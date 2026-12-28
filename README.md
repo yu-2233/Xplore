@@ -1,3 +1,5 @@
+> **中文教程 / Chinese tutorial:** [Xplore 中文使用教程](Xplore-中文使用教程.md) — 使用公开 XRD 数据，从打开文件、基线校正和平滑，到导出 CSV / PNG 的完整示例。
+
 # Xplore
 
 A tiny, zero-install Windows desktop app for XRD data: file conversion, baseline correction,
