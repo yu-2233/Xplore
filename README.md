@@ -1,9 +1,60 @@
-> **仓库说明：** 预编译的完整发行文件夹在 `Xplore 2.0/`，直接运行 `Xplore 2.0\Xplore.exe`；源码在 `src/`，测试在 `tests/`。在仓库根目录运行 `build.bat` / `test.bat` 可重新构建并运行 188 项回归测试。
-> 旧版 v2.0.0 的中文入门教程见 [Xplore 中文使用教程](Xplore-%E4%B8%AD%E6%96%87%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)。
-> 最新版本下载见 [Releases](https://github.com/yu-2233/Xplore/releases)。
-
 # Xplore
 
+一个极简、零安装的 Windows XRD 数据处理工具：`.brml/.raw/.xrdml → CSV` 转换、基线校正、Savitzky-Golay 平滑、XRD 精修（Rietveld）、曲线可视化与多种分析工具。单个程序，无需安装 Python/pip 或任何运行库，无需联网，Windows 10/11 直接运行。界面默认中文，可在“语言(L)”菜单切换中文 / English。
+
+> 预编译的完整发行文件夹位于 [`Xplore 2.0/`](Xplore%202.0/)，直接运行 `Xplore 2.0\Xplore.exe`（或在下方直接下载单独 exe）。源码在 `src/`，测试在 `tests/`；在仓库根目录运行 `build.bat` / `test.bat` 可重新构建并运行全部 188 项回归测试。
+
+## 功能说明
+
+- **数据读取**：Bruker `.brml`（DataViews 感知、优先 `Final` 路径、多扫描）、Bruker `.raw`（RAW2 / RAW4.00 / RAW1.01 / Rigaku 二进制与文本，支持多范围/多扫描）、PANalytical `.xrdml`（支持 `counts × beamAttenuationFactors`），以及 `.csv` / `.xy` / `.xye` / `.ras` / `.txt` 两列数据。
+- **批量转换**：选择输入/输出文件夹，可选递归子文件夹与 `.metadata.json`；多扫描输出 `name_scan1.csv` 等；同目录同名文件优先级 `.brml > .xrdml > .raw`，输出重名会自动消歧；默认跳过已存在输出，可显式勾选覆盖。
+- **基线校正**：`ARPLS`（默认）、`AirPLS`、`AsLS`、`iModPoly`、`ModPoly`、`Polynomial`、`None`，参数 Lambda / Diff order / Max iter / Tolerance / Poly order 可调，修正后强度保持非负。
+- **Savitzky-Golay 平滑**：窗口 `11`、阶数 `3`，可开关；边缘处理与 `scipy.signal.savgol_filter(mode="interp")` 一致。
+- **XRD 精修（Rietveld）**：加载 CIF 结构，按全谱最小二乘精修晶胞参数（按晶系约束）、零点漂移、TCH 伪 Voigt 峰形（Caglioti U/V/W + X/Y）、Chebyshev 背景、标度因子、各位点 Biso 或各向异性 Uij、可选原子坐标与占位度、Cu Kα1/Kα2 双线、March-Dollase 择优取向、反常散射（Cromer-Liberman f′/f″）与仪器分辨率文件；输出观测/计算/背景/差值曲线、Bragg 刻度、Rwp/Rp/Rexp/χ²/GoF、参数表（含估计误差）、原子位点表、峰表与完整报告，可导出拟合 CSV、峰表 CSV、文本报告和 PNG。
+- **分析与辅助工具**：结晶度分析（峰面积法）、Kα2 剥离（Rachinger）、d 值 / 2θ 计算器、晶粒尺寸分析（Scherrer / Williamson-Hall）、批量精修（同一 CIF 精修文件夹并导出汇总 CSV）。
+- **曲线可视化**：上下双图（原始+基线、校正+平滑）、滚轮缩放、拖动平移、双击复位、悬停读数、叠加参考图谱；支持 PNG 与矢量 EMF 导出。
+- **界面与持久化**：统一浅色主题与卡片式侧栏、中英文即时切换、参数修改实时预览、异步加载/处理与取消、项目保存/加载（`.xplore.json`）、最近文件、设置持久化、`%APPDATA%\Xplore` 诊断日志。
+
+## 下载与安装
+
+- **直接下载 exe（v2.1.0）**：<https://github.com/yu-2233/Xplore/releases/download/v2.1.0/Xplore.exe>
+- **完整发行包（v2.1.0）**：<https://github.com/yu-2233/Xplore/releases/download/v2.1.0/Xplore-2.1.0.zip>（解压后运行 `Xplore 2.0\Xplore.exe`，包含示例数据、截图与许可文件）
+- **Releases 页面**：<https://github.com/yu-2233/Xplore/releases/tag/v2.1.0>
+
+下载后双击 `Xplore.exe` 即可运行；运行时仅需 Windows 10/11 自带的 .NET Framework 4.x，无需 Python、pip、第三方 DLL 或安装程序。也可以把 XRD 文件拖到窗口、通过命令行 `Xplore.exe sample.brml` 或 Windows“打开方式”启动。
+
+**SHA-256：**
+
+```text
+b5d06cf093ca58001173059ea426551523fdfecbc319ee1abcd9bc5c11d1fa92  Xplore.exe
+d86699d073ae0ae4ad480225ff39a5ddbcd2c93f09a19c5210510b28a5dd99ba  Xplore-2.1.0.zip
+```
+
+## 更新说明（v2.1.0）
+
+更新日志：详细历史见 [CHANGELOG.md](CHANGELOG.md)（发行包内为 [`Xplore 2.0/CHANGELOG.md`](Xplore%202.0/CHANGELOG.md)）。
+
+### 相比 v2.0.0 新增
+
+- **全谱 Rietveld 精修（XRD 精修）**：CIF 读取与对称性展开、晶胞/零点/TCH 峰形/Chebyshev 背景/标度因子/Biso/各向异性 Uij/坐标与占位度精修、Kα1/Kα2 双线、March-Dollase 择优取向、Cromer-Liberman 反常散射、仪器分辨率文件、Rwp/Rp/Rexp/χ²/GoF、峰表/原子位点表/完整报告与多种导出。
+- **更多数据格式**：Bruker RAW2 / RAW4.00 / RAW1.01、Rigaku `.raw`、`.xrdml`（含 counts × beamAttenuationFactors）、`.xye` / `.ras` / `.txt`。
+- **新增工具**：Kα2 剥离、结晶度分析、d 值/2θ 计算器、晶粒尺寸（Scherrer / Williamson-Hall）、批量精修、项目文件（`.xplore.json`）、设置持久化、最近文件、叠加参考图谱、EMF/PNG 导出、诊断日志。
+- **界面与交互**：全新浅色主题与卡片式界面、中英文切换、实时预览、异步加载/处理/精修与取消、绘图缩放/平移/悬停读数、密集曲线按像素列抽稀。
+
+### 可靠性与正确性修复
+
+- 修正 Kα2 剥离方向与 Rachinger 递推（使用低角已校正值）；拒绝大于 1 的 Kα2 比例。
+- 修正 Bruker RAW2 解析：按块数、变长块头、多范围与负步长读取，避免把多块文件拼成一条扫描。
+- 严格校验 CIF 对称性：非标准 H-M 轴/原点后缀（如 `:c`、`:1`、`:2`）无显式对称操作时拒绝；支持 R 中心群原始菱方设置的显式对称操作；拒绝越界空间群编号；`type_symbol` 缺失标记回退到 label；非法/越界 Biso、Uiso 报错。
+- 稳健的 Levenberg-Marquardt 精修：单个参数扰动失效不再中止整次精修；非正交晶胞保留真实各向异性 Uij；标度因子/占位度参考位点避开零占位位点；显式晶系选择不再被菱方自动检测覆盖；限制择优取向轴指数范围。
+- 修正 Williamson-Hall 微应变（对 `x = 4 sinθ` 斜率即 ε）；修正 Whittaker 多项式零空间判定；修正 ARPLS/AsLS 在 d 次多项式信号上的行为。
+- BRML 清单缺失引用成员时直接报错；拒绝 XRDML 非 2θ 命名轴与 RAW4 不支持的扫描类型；保留有效 Locked Coupled 扫描。
+- 修正仪器分辨率文件解析（`x,FWHM` 等表头、单行表、列数不一致）；批处理输出重名自动消歧；CIF/文本输入上限与流式解析；补齐全部中文错误消息；Kα2 剥离后精修对话框不再默认重新勾选 Cu Kα2 双线。
+- 回归测试由 157 项扩展至 **188 项**（新增 `tests/AuditRegressionTests.cs`），覆盖上述修复场景。
+
+---
+
+## 详细说明文档（完整 README 原文）
 A tiny, zero-install Windows desktop app for XRD data: file conversion, baseline correction,
 Savitzky-Golay smoothing, Rietveld refinement and curve visualization.
 The interface is **Chinese by default** and can be switched between 中文 and English from the **Language** menu.
