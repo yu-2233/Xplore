@@ -5,6 +5,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace Xplore
@@ -24,15 +26,220 @@ namespace Xplore
         public List<KeyValuePair<string, string>> Failures = new List<KeyValuePair<string, string>>();
     }
 
+    internal sealed class StagedFileWrite
+    {
+        public string TargetPath;
+        public string TempPath;
+        public string BackupPath;
+        public bool Existed;
+        public bool Installed;
+    }
+
+    internal static class AtomicFileUtility
+    {
+        private static string NewTempPath(string path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string directory = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(directory)) directory = ".";
+            return Path.Combine(
+                directory,
+                "." + Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        }
+
+        public static void WriteAllText(string path, string contents, Encoding encoding)
+        {
+            WriteText(path, encoding, delegate(StreamWriter writer)
+            {
+                writer.Write(contents);
+            });
+        }
+
+        public static void WriteText(string path, Encoding encoding, Action<StreamWriter> writeAction)
+        {
+            string tempPath = StageText(path, encoding, writeAction);
+            try
+            {
+                CommitStagedFile(tempPath, path);
+            }
+            finally
+            {
+                TryDelete(tempPath);
+            }
+        }
+
+        public static string StageText(string path, Encoding encoding, Action<StreamWriter> writeAction)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentException(L.T("File path is required."));
+            if (writeAction == null) throw new ArgumentNullException("writeAction");
+            string tempPath = NewTempPath(path);
+            try
+            {
+                using (StreamWriter writer = new StreamWriter(tempPath, false, encoding ?? new UTF8Encoding(false)))
+                {
+                    writeAction(writer);
+                }
+                return tempPath;
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+        }
+
+        private static void CommitStagedFile(string tempPath, string fullPath)
+        {
+            if (File.Exists(fullPath))
+            {
+                File.Replace(tempPath, fullPath, null);
+            }
+            else
+            {
+                File.Move(tempPath, fullPath);
+            }
+        }
+
+        public static void CommitPair(StagedFileWrite first, StagedFileWrite second)
+        {
+            StagedFileWrite[] writes = second == null ? new StagedFileWrite[] { first } : new StagedFileWrite[] { first, second };
+            bool committed = false;
+            try
+            {
+                for (int i = 0; i < writes.Length; i++)
+                {
+                    StagedFileWrite write = writes[i];
+                    write.Existed = File.Exists(write.TargetPath);
+                    if (write.Existed) File.Copy(write.TargetPath, write.BackupPath, false);
+                    CommitStagedFile(write.TempPath, write.TargetPath);
+                    write.Installed = true;
+                }
+                committed = true;
+            }
+            catch
+            {
+                for (int i = writes.Length - 1; i >= 0; i--)
+                {
+                    StagedFileWrite write = writes[i];
+                    if (!write.Installed) continue;
+                    try
+                    {
+                        if (write.Existed) File.Replace(write.BackupPath, write.TargetPath, null);
+                        else File.Delete(write.TargetPath);
+                        write.Installed = false;
+                    }
+                    catch (Exception rollbackError)
+                    {
+                        XrdLog.Error("Failed to roll back converted output " + write.TargetPath, rollbackError);
+                    }
+                }
+                throw;
+            }
+            finally
+            {
+                for (int i = 0; i < writes.Length; i++)
+                {
+                    TryDelete(writes[i].TempPath);
+                    // Keep the only surviving original if rollback itself failed.
+                    if (committed || !writes[i].Installed) TryDelete(writes[i].BackupPath);
+                }
+            }
+        }
+
+        public static void DeleteStagingFiles(StagedFileWrite first, StagedFileWrite second)
+        {
+            StagedFileWrite[] writes = second == null ? new StagedFileWrite[] { first } : new StagedFileWrite[] { first, second };
+            for (int i = 0; i < writes.Length; i++)
+            {
+                TryDelete(writes[i].TempPath);
+                if (!writes[i].Installed) TryDelete(writes[i].BackupPath);
+            }
+        }
+
+        private static void TryDelete(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
     public static class XrdIO
     {
-        private static readonly string[] XrdExtensions = { ".brml", ".raw", ".xrdml", ".csv", ".xy" };
+        private static readonly string[] XrdExtensions = { ".brml", ".raw", ".xrdml", ".csv", ".xy", ".ras", ".txt", ".xye" };
         private static readonly Dictionary<string, int> SuffixPriority = new Dictionary<string, int>
         {
             { ".brml", 0 }, { ".xrdml", 1 }, { ".raw", 2 }
         };
 
         private static readonly Encoding Latin1 = Encoding.GetEncoding(28591);
+        private const int MaxBinaryPoints = 5000000;
+        private const int MaxScansPerFile = 4096;
+        private const long MaxRawTextBytes = 256L * 1024 * 1024;
+        private const long MaxTextScanBytes = 64L * 1024 * 1024;
+        private const long MaxXrdmlBytes = 512L * 1024 * 1024;
+        private const int MaxXmlCharacters = 128 * 1024 * 1024;
+        private const int MaxZipEntries = 1024;
+        private const long MaxZipEntryBytes = 256L * 1024 * 1024;
+        private const long MaxZipUncompressedBytes = 512L * 1024 * 1024;
+        private const int MaxTotalScanPoints = 10000000;
+
+        private static void EnsureFinite(double value, string context)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                throw new InvalidOperationException(context + ": " + L.T("non-finite number"));
+            }
+        }
+
+        private static float ReadFiniteSingle(byte[] data, long offset, string context)
+        {
+            if (offset < 0 || offset > (long)data.Length - 4)
+            {
+                throw new InvalidOperationException(context + ": " + L.T("truncated binary data"));
+            }
+            float value = BitConverter.ToSingle(data, (int)offset);
+            if (float.IsNaN(value) || float.IsInfinity(value))
+            {
+                throw new InvalidOperationException(context + ": " + L.T("non-finite number"));
+            }
+            return value;
+        }
+
+        private static double ReadFiniteDouble(byte[] data, long offset, string context)
+        {
+            if (offset < 0 || offset > (long)data.Length - 8)
+            {
+                throw new InvalidOperationException(context + ": " + L.T("truncated binary data"));
+            }
+            double value = BitConverter.ToDouble(data, (int)offset);
+            EnsureFinite(value, context);
+            return value;
+        }
+
+        private static uint ReadUInt32(byte[] data, long offset, string context)
+        {
+            if (offset < 0 || offset > (long)data.Length - 4)
+            {
+                throw new InvalidOperationException(context + ": " + L.T("truncated binary data"));
+            }
+            return BitConverter.ToUInt32(data, (int)offset);
+        }
+
+        private static double GeneratedCoordinate(double start, double step, int index, string context)
+        {
+            double value = start + (double)index * step;
+            EnsureFinite(value, context);
+            return value;
+        }
 
         public static bool IsXrdPath(string path)
         {
@@ -47,12 +254,84 @@ namespace Xplore
 
         public static List<XrdScan> ReadScans(string path)
         {
+            List<XrdScan> scans;
             string ext = Path.GetExtension(path).ToLowerInvariant();
-            if (ext == ".brml") return ReadBrml(path);
-            if (ext == ".raw") return ReadRaw(path);
-            if (ext == ".xrdml") return ReadXrdml(path);
-            if (ext == ".csv" || ext == ".xy") return new List<XrdScan> { ReadCsvScan(path) };
-            throw new InvalidOperationException(L.F("Unsupported file type: {0}", ext));
+            if (ext == ".brml") scans = ReadBrml(path);
+            else if (ext == ".raw") scans = ReadRaw(path);
+            else if (ext == ".xrdml") scans = ReadXrdml(path);
+            else if (ext == ".csv" || ext == ".xy" || ext == ".xye" || ext == ".ras" || ext == ".txt") scans = new List<XrdScan> { ReadTextScan(path) };
+            else throw new InvalidOperationException(L.F("Unsupported file type: {0}", ext));
+            if (scans.Count > MaxScansPerFile)
+            {
+                throw new InvalidOperationException(path + ": " + L.T("excessive scan count"));
+            }
+            for (int i = 0; i < scans.Count; i++) SortScan(scans[i], path);
+            return scans;
+        }
+
+        private static void SortScan(XrdScan scan, string path)
+        {
+            if (scan.X == null || scan.Y == null || scan.X.Length != scan.Y.Length || scan.X.Length == 0)
+            {
+                throw new InvalidOperationException(path + ": " + L.T("invalid or empty scan arrays"));
+            }
+            Array.Sort(scan.X, scan.Y);
+            for (int i = 1; i < scan.X.Length; i++)
+            {
+                if (scan.X[i] == scan.X[i - 1])
+                {
+                    throw new InvalidOperationException(path + ": " + L.F("duplicate X value at point {0}", i + 1));
+                }
+                if (scan.X[i] < scan.X[i - 1])
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("inconsistent X ordering"));
+                }
+            }
+        }
+
+        private static byte[] ReadBoundedBytes(string path, long maxBytes)
+        {
+            FileInfo info = new FileInfo(path);
+            if (!info.Exists) throw new InvalidOperationException(path + ": " + L.T("file does not exist"));
+            if (info.Length > maxBytes)
+            {
+                throw new InvalidOperationException(path + ": " + L.F("file exceeds the {0}-byte input limit", maxBytes));
+            }
+            return File.ReadAllBytes(path);
+        }
+
+        private static bool LooksLikeText(byte[] data)
+        {
+            if (data.Length == 0) return true;
+            if (data.Length >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) ||
+                                     (data[0] == 0xFE && data[1] == 0xFF))) return true;
+            int printable = 0;
+            int controls = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                byte value = data[i];
+                if (value == 0) return false;
+                if (value == 0x09 || value == 0x0A || value == 0x0D || (value >= 0x20 && value <= 0x7E) || value >= 0xA0)
+                {
+                    printable++;
+                }
+                else
+                {
+                    controls++;
+                }
+            }
+            // A few non-ASCII bytes are normal in Latin-1/UTF-8 text exports.
+            return printable >= 0.95 * data.Length && controls <= 0.05 * data.Length;
+        }
+
+        private static XmlReaderSettings CreateXmlReaderSettings()
+        {
+            return new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = MaxXmlCharacters
+            };
         }
 
         // ------------------------------------------------------------------
@@ -119,39 +398,134 @@ namespace Xplore
 
         private static List<double> ParseFloatList(string text, string context)
         {
+            return ParseFloatList(text, context, MaxBinaryPoints);
+        }
+
+        private static List<double> ParseFloatList(string text, string context, int maxCount)
+        {
+            // Parse tokens incrementally instead of Replace(...).Split(...):
+            // a large listPositions/intensities block must hit the point-count
+            // limit before allocating an unbounded string array.
             List<double> result = new List<double>();
-            string[] parts = text.Replace(",", " ").Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < parts.Length; i++)
+            if (string.IsNullOrEmpty(text)) return result;
+            int i = 0;
+            int n = text.Length;
+            while (i < n)
             {
-                result.Add(ParseDouble(parts[i], context));
+                while (i < n && IsFloatSeparator(text[i])) i++;
+                if (i >= n) break;
+                int start = i;
+                while (i < n && !IsFloatSeparator(text[i])) i++;
+                if (result.Count >= maxCount)
+                {
+                    throw new InvalidOperationException(context + ": " + L.T("excessive point count"));
+                }
+                result.Add(ParseDouble(text.Substring(start, i - start), context));
             }
             return result;
         }
 
+        private static bool IsFloatSeparator(char c)
+        {
+            return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
         private static string FormatInvariant(double value)
         {
-            return value.ToString("R", CultureInfo.InvariantCulture);
+            return value.ToString("G17", CultureInfo.InvariantCulture);
         }
 
         // ------------------------------------------------------------------
         // Bruker .brml
         // ------------------------------------------------------------------
 
-        private static XDocument LoadZipXml(ZipArchiveEntry entry)
+        private sealed class BrmlReadContext
         {
-            using (Stream stream = entry.Open())
+            public long TotalBytesRead;
+        }
+
+        private sealed class BrmlEntryStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly BrmlReadContext _context;
+            private long _entryBytesRead;
+
+            public BrmlEntryStream(Stream inner, BrmlReadContext context)
             {
-                return XDocument.Load(stream);
+                _inner = inner;
+                _context = context;
+            }
+
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position
+            {
+                get { throw new NotSupportedException(); }
+                set { throw new NotSupportedException(); }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int read = _inner.Read(buffer, offset, count);
+                _entryBytesRead += read;
+                _context.TotalBytesRead += read;
+                if (_entryBytesRead > MaxZipEntryBytes || _context.TotalBytesRead > MaxZipUncompressedBytes)
+                {
+                    throw new InvalidDataException(L.T("BRML uncompressed data exceeds the input limit."));
+                }
+                return read;
+            }
+
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _inner.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
+        private static XDocument LoadZipXml(ZipArchiveEntry entry, BrmlReadContext context)
+        {
+            using (Stream stream = new BrmlEntryStream(entry.Open(), context))
+            using (XmlReader reader = XmlReader.Create(stream, CreateXmlReaderSettings()))
+            {
+                return XDocument.Load(reader);
             }
         }
 
         private static List<XrdScan> ReadBrml(string path)
         {
             List<XrdScan> scans = new List<XrdScan>();
+            FileInfo fileInfo = new FileInfo(path);
+            if (fileInfo.Exists && fileInfo.Length > MaxXrdmlBytes)
+            {
+                throw new InvalidOperationException(path + ": " + L.T("file exceeds the input size limit"));
+            }
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (ZipArchive archive = new ZipArchive(fs, ZipArchiveMode.Read))
             {
+                if (archive.Entries.Count > MaxZipEntries)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("BRML archive has too many members"));
+                }
                 List<ZipArchiveEntry> entries = archive.Entries.ToList();
+                long declaredBytes = 0;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    if (entries[i].Length > MaxZipEntryBytes || entries[i].Length > MaxZipUncompressedBytes - declaredBytes)
+                    {
+                        throw new InvalidOperationException(path + ": " + L.T("BRML member exceeds the uncompressed size limit"));
+                    }
+                    declaredBytes += entries[i].Length;
+                }
+                BrmlReadContext readContext = new BrmlReadContext();
+                long totalPoints = 0;
                 ZipArchiveEntry container = entries.FirstOrDefault(
                     e => e.FullName.Equals("Experiment0/DataContainer.xml", StringComparison.OrdinalIgnoreCase));
                 if (container == null)
@@ -161,20 +535,21 @@ namespace Xplore
 
                 Dictionary<string, string> shared = new Dictionary<string, string>();
                 List<string> rawMembers = new List<string>();
+                bool hasReferenceList = false;
                 if (container != null)
                 {
                     try
                     {
-                        XDocument containerDoc = LoadZipXml(container);
+                        XDocument containerDoc = LoadZipXml(container, readContext);
                         shared = BrmlSharedMetadata(containerDoc);
-                        rawMembers = BrmlRawMembersFromContainer(containerDoc, entries);
+                        rawMembers = BrmlRawMembersFromContainer(containerDoc, out hasReferenceList);
                     }
                     catch (Exception ex)
                     {
                         throw new InvalidOperationException(path + ": " + ex.Message);
                     }
                 }
-                if (rawMembers.Count == 0)
+                if (!hasReferenceList || rawMembers.Count == 0)
                 {
                     rawMembers = BrmlRawMembersFallback(entries);
                 }
@@ -189,11 +564,15 @@ namespace Xplore
                     string member = rawMembers[m];
                     ZipArchiveEntry entry = entries.FirstOrDefault(
                         e => e.FullName.Equals(member, StringComparison.OrdinalIgnoreCase));
-                    if (entry == null) continue;
+                    if (entry == null)
+                    {
+                        throw new InvalidOperationException(path + ": " +
+                            L.F("BRML archive is missing referenced member {0}", member));
+                    }
                     XDocument rawDoc;
                     try
                     {
-                        rawDoc = LoadZipXml(entry);
+                        rawDoc = LoadZipXml(entry, readContext);
                     }
                     catch (Exception ex)
                     {
@@ -216,6 +595,11 @@ namespace Xplore
                         try
                         {
                             XrdScan scan = ParseBrmlRoute(selected[r], rawRoot, path, baseName, member);
+                            totalPoints += scan.X.Length;
+                            if (totalPoints > MaxTotalScanPoints || scans.Count >= MaxScansPerFile)
+                            {
+                                throw new InvalidOperationException(path + ": " + L.T("excessive BRML point or scan count"));
+                            }
                             foreach (KeyValuePair<string, string> pair in shared)
                             {
                                 scan.Metadata[pair.Key] = pair.Value;
@@ -268,25 +652,22 @@ namespace Xplore
             return metadata;
         }
 
-        private static List<string> BrmlRawMembersFromContainer(XDocument containerDoc, List<ZipArchiveEntry> entries)
+        private static List<string> BrmlRawMembersFromContainer(XDocument containerDoc, out bool hasReferenceList)
         {
+            hasReferenceList = false;
             List<string> members = new List<string>();
             XElement root = containerDoc.Root;
             if (root == null) return members;
             XElement refList = FirstDesc(root, "RawDataReferenceList");
             if (refList == null) return members;
-            List<string> referenced = new List<string>();
+            hasReferenceList = true;
+            // Return every referenced member, including ones that are absent
+            // from the archive; the caller validates existence so an incomplete
+            // manifest fails instead of silently falling back to unrelated files.
             foreach (XElement element in refList.Descendants())
             {
                 string value = TextOf(element);
-                if (value.Length > 0) referenced.Add(value);
-            }
-            for (int i = 0; i < referenced.Count; i++)
-            {
-                string reference = referenced[i];
-                ZipArchiveEntry entry = entries.FirstOrDefault(
-                    e => e.FullName.Equals(reference, StringComparison.OrdinalIgnoreCase));
-                if (entry != null) members.Add(entry.FullName);
+                if (value.Length > 0) members.Add(value);
             }
             return members;
         }
@@ -306,7 +687,7 @@ namespace Xplore
                 string number = rest.Substring(0, rest.Length - 4);
                 int parsed;
                 if (!int.TryParse(number, out parsed)) continue;
-                string experiment = lower.Substring(0, lower.IndexOf('/'));
+                string experiment = lower.IndexOf('/') >= 0 ? lower.Substring(0, lower.IndexOf('/')) : lower;
                 string sortKey = experiment + "|" + parsed.ToString("D8");
                 found.Add(new KeyValuePair<string, string>(sortKey, name));
             }
@@ -373,7 +754,15 @@ namespace Xplore
         private static XrdScan ParseBrmlRoute(XElement route, XElement rawRoot, string path, string baseName, string member)
         {
             List<XElement> datums = Children(route, "Datum").ToList();
+            if (datums.Count > MaxBinaryPoints)
+            {
+                throw new InvalidOperationException(L.T("BRML route has an excessive datum count"));
+            }
             if (datums.Count == 0) datums = Desc(route, "Datum").ToList();
+            if (datums.Count > MaxBinaryPoints)
+            {
+                throw new InvalidOperationException(L.T("BRML route has an excessive datum count"));
+            }
 
             int? twoThetaIndex;
             int? intensityIndex;
@@ -485,12 +874,13 @@ namespace Xplore
         // Bruker .raw
         // ------------------------------------------------------------------
 
-        private static string RawText(byte[] data, int start, int end)
+        private static string RawText(byte[] data, long start, long end)
         {
             if (start < 0 || end > data.Length || end <= start) return "";
-            int stop = start;
-            while (stop < end && data[stop] != 0) stop++;
-            return Latin1.GetString(data, start, stop - start).Trim();
+            long stop = start;
+            while (stop < end && data[(int)stop] != 0) stop++;
+            if (stop - start > int.MaxValue) throw new InvalidOperationException(L.T("RAW text field is too large"));
+            return Latin1.GetString(data, (int)start, (int)(stop - start)).Trim();
         }
 
         private static bool DataStartsWith(byte[] data, string text)
@@ -505,59 +895,120 @@ namespace Xplore
 
         private static List<XrdScan> ReadRaw(string path)
         {
-            byte[] data = File.ReadAllBytes(path);
-            if (DataStartsWith(data, "RAW2")) return new List<XrdScan> { ParseRaw2(path, data) };
+            byte[] data = ReadBoundedBytes(path, MaxRawTextBytes);
+            if (DataStartsWith(data, "RAW2")) return ParseRaw2(path, data);
             if (DataStartsWith(data, "RAW4.00")) return ParseRaw4(path, data);
             if (DataStartsWith(data, "RAW1.01")) return ParseRaw1(path, data);
+            Exception textError = null;
+            if (LooksLikeText(data))
+            {
+                // Some vendors use .raw for plain-text exports. Prefer a
+                // successful text parse, but retain known Rigaku layouts for
+                // binary variants whose bytes happen to look text-like.
+                try
+                {
+                    return new List<XrdScan> { ReadTextScan(path) };
+                }
+                catch (Exception ex)
+                {
+                    textError = ex;
+                }
+            }
+            XrdScan rigaku = ParseRigakuRaw(path, data);
+            if (rigaku != null) return new List<XrdScan> { rigaku };
             string magic = RawText(data, 0, Math.Min(data.Length, 8));
-            throw new InvalidOperationException(
-                path + ": unsupported RAW header \"" + magic + "\" (supported: RAW2, RAW4.00, RAW1.01)");
+            string message = path + ": " + L.F("unsupported RAW header \"{0}\" (supported: RAW2, RAW4.00, RAW1.01, Rigaku binary, or text export)", magic);
+            if (textError != null)
+            {
+                throw new InvalidOperationException(message + "; text parse failed: " + textError.Message, textError);
+            }
+            throw new InvalidOperationException(message);
         }
 
-        private static XrdScan ParseRaw2(string path, byte[] data)
+        private static List<XrdScan> ParseRaw2(string path, byte[] data)
         {
-            const int headerSize = 324;
-            if (data.Length < headerSize) throw new InvalidOperationException(path + ": truncated RAW2 file");
-            if ((data.Length - headerSize) % 4 != 0)
+            // RAW2 layout (Bruker): "RAW2", int32 block count at offset 4,
+            // block 0 header at offset 256. Each block starts with a uint16
+            // header length and uint16 step count, followed by step (float) at
+            // +12 and start 2theta (float) at +16; intensities follow the
+            // block header as float32 values. Blocks may have different header
+            // lengths and the next block starts right after this block's data.
+            const int firstBlockOffset = 256;
+            if (data.Length < firstBlockOffset + 18)
             {
-                throw new InvalidOperationException(path + ": raw data length is not divisible by 4");
+                throw new InvalidOperationException(path + ": " + L.T("truncated RAW2 file"));
             }
-            int count = (data.Length - headerSize) / 4;
-            float start = BitConverter.ToSingle(data, 0x110);
-            float step = BitConverter.ToSingle(data, 0x10C);
-            if (count == 0 || float.IsNaN(start) || float.IsInfinity(start) || float.IsNaN(step)
-                || float.IsInfinity(step) || step <= 0)
+            int blockCount = BitConverter.ToInt32(data, 4);
+            if (blockCount <= 0 || blockCount > MaxScansPerFile)
             {
-                throw new InvalidOperationException(path + ": invalid RAW2 angle metadata");
+                throw new InvalidOperationException(path + ": " + L.T("invalid or excessive RAW2 scan count"));
             }
-            double[] x = new double[count];
-            double[] y = new double[count];
-            for (int i = 0; i < count; i++)
+            List<XrdScan> scans = new List<XrdScan>(blockCount);
+            long pos = firstBlockOffset;
+            long totalPoints = 0;
+            for (int block = 0; block < blockCount; block++)
             {
-                x[i] = start + i * (double)step;
-                y[i] = BitConverter.ToSingle(data, headerSize + i * 4);
+                if (pos < 0 || pos > (long)data.Length - 20)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("truncated RAW2 block header"));
+                }
+                int headLen = BitConverter.ToUInt16(data, (int)pos);
+                int count = BitConverter.ToUInt16(data, (int)(pos + 2));
+                if (headLen < 20 || count <= 0 || count > MaxBinaryPoints)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("invalid or excessive RAW2 point count"));
+                }
+                float start = ReadFiniteSingle(data, pos + 16, path + " RAW2 start");
+                float step = ReadFiniteSingle(data, pos + 12, path + " RAW2 step");
+                if (step == 0.0f)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("invalid RAW2 angle metadata"));
+                }
+                if ((long)headLen > (long)data.Length - pos ||
+                    (long)count * 4 > (long)data.Length - (pos + headLen))
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("truncated RAW2 intensity data"));
+                }
+                totalPoints += count;
+                if (totalPoints > MaxTotalScanPoints)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("excessive total point count"));
+                }
+                long dataOffset = pos + headLen;
+                double[] x = new double[count];
+                double[] y = new double[count];
+                for (int i = 0; i < count; i++)
+                {
+                    x[i] = GeneratedCoordinate(start, step, i, path + " RAW2 angle");
+                    y[i] = ReadFiniteSingle(data, dataOffset + (long)i * 4, path + " RAW2 intensity");
+                }
+                XrdScan scan = new XrdScan();
+                scan.X = x;
+                scan.Y = y;
+                scan.Label = Path.GetFileNameWithoutExtension(path);
+                scan.SourceFile = path;
+                scan.Metadata["raw_version"] = "RAW2";
+                scan.Metadata["points"] = count.ToString(CultureInfo.InvariantCulture);
+                scan.Metadata["start_deg"] = FormatInvariant(start);
+                scan.Metadata["step_deg"] = FormatInvariant(step);
+                scans.Add(scan);
+                pos = dataOffset + (long)count * 4;
             }
-            XrdScan scan = new XrdScan();
-            scan.X = x;
-            scan.Y = y;
-            scan.Label = Path.GetFileNameWithoutExtension(path);
-            scan.SourceFile = path;
-            scan.Metadata["raw_version"] = "RAW2";
-            scan.Metadata["points"] = count.ToString(CultureInfo.InvariantCulture);
-            scan.Metadata["start_deg"] = FormatInvariant(start);
-            scan.Metadata["step_deg"] = FormatInvariant(step);
-            return scan;
+            return scans;
         }
 
-        private static void Raw4Block(byte[] data, int offset, int limit, out uint kind, out int size)
+        private static void Raw4Block(byte[] data, long offset, long limit, out uint kind, out long size)
         {
-            if (offset + 8 > limit) throw new InvalidOperationException("truncated RAW4 block header");
-            kind = BitConverter.ToUInt32(data, offset);
-            size = (int)BitConverter.ToUInt32(data, offset + 4);
-            if (size < 8 || offset + size > limit) throw new InvalidOperationException("invalid RAW4 block length");
+            if (offset < 0 || limit > data.Length || offset > limit - 8)
+            {
+                throw new InvalidOperationException(L.T("truncated RAW4 block header"));
+            }
+            kind = ReadUInt32(data, offset, "RAW4 block header");
+            size = ReadUInt32(data, offset + 4, "RAW4 block length");
+            if (size < 8 || size > limit - offset) throw new InvalidOperationException(L.T("invalid RAW4 block length"));
         }
 
-        private static void ParseRaw4Source(byte[] data, int offset, Dictionary<string, string> source)
+        private static void ParseRaw4Source(byte[] data, long offset, Dictionary<string, string> source)
         {
             string material = RawText(data, offset + 116, offset + 120);
             if (material.Length > 0) source["anode_material"] = material;
@@ -568,67 +1019,86 @@ namespace Xplore
             };
             for (int i = 0; i < keys.Length; i++)
             {
-                double value = BitConverter.ToDouble(data, offset + 72 + i * 8);
+                double value = BitConverter.ToDouble(data, (int)(offset + 72 + i * 8));
                 if (double.IsNaN(value) || double.IsInfinity(value) || value < 0) continue;
                 if (value == 0 && keys[i] != "kalpha2_kalpha1_ratio") continue;
                 source[keys[i]] = FormatInvariant(value);
             }
         }
 
-        private static XrdScan ParseRaw4Range(byte[] data, int offset, int rangeIndex, Dictionary<string, string> source, out int nextOffset)
+        private static XrdScan ParseRaw4Range(byte[] data, long offset, int rangeIndex, Dictionary<string, string> source,
+            ref long totalPoints, out long nextOffset)
         {
-            if (offset + 160 > data.Length) throw new InvalidOperationException("truncated RAW4 range header");
+            if (offset < 0 || offset > (long)data.Length - 160) throw new InvalidOperationException(L.T("truncated RAW4 range header"));
             string mode = RawText(data, offset + 32, offset + 56);
-            double start = BitConverter.ToDouble(data, offset + 72);
-            double step = BitConverter.ToDouble(data, offset + 80);
-            int count = (int)BitConverter.ToUInt32(data, offset + 88);
-            float timeMs = BitConverter.ToSingle(data, offset + 92);
-            float voltage = BitConverter.ToSingle(data, offset + 100);
-            float current = BitConverter.ToSingle(data, offset + 104);
-            int recordSize = (int)BitConverter.ToUInt32(data, offset + 136);
-            int driveSize = (int)BitConverter.ToUInt32(data, offset + 140);
-            if (count <= 0 || double.IsNaN(start) || double.IsInfinity(start)
-                || double.IsNaN(step) || double.IsInfinity(step) || step == 0)
+            string normalizedMode = mode.Trim().ToLowerInvariant();
+            bool coupledScan = normalizedMode.Contains("coupled");
+            bool detectorScan = normalizedMode.Contains("detector");
+            bool namedTwoTheta = normalizedMode.Contains("2theta") || normalizedMode.Contains("two theta") ||
+                                 normalizedMode.Contains("twotheta");
+            if (normalizedMode.Length > 0 && !(coupledScan || detectorScan || namedTwoTheta))
             {
-                throw new InvalidOperationException("invalid RAW4 scan coordinates or point count");
+                throw new InvalidOperationException(L.F(
+                    "RAW4 range uses unsupported scan type '{0}'; only 2Theta scans can be imported.", mode));
             }
-            if (recordSize < 4) throw new InvalidOperationException("RAW4 records cannot contain an intensity value");
+            double start = ReadFiniteDouble(data, offset + 72, "RAW4 range start");
+            double step = ReadFiniteDouble(data, offset + 80, "RAW4 range step");
+            long count = ReadUInt32(data, offset + 88, "RAW4 point count");
+            float timeMs = BitConverter.ToSingle(data, (int)(offset + 92));
+            float voltage = BitConverter.ToSingle(data, (int)(offset + 100));
+            float current = BitConverter.ToSingle(data, (int)(offset + 104));
+            long recordSize = ReadUInt32(data, offset + 136, "RAW4 record size");
+            long driveSize = ReadUInt32(data, offset + 140, "RAW4 drive size");
+            if (count <= 0 || count > MaxBinaryPoints || step == 0)
+            {
+                throw new InvalidOperationException(L.T("invalid or excessive RAW4 scan coordinates or point count"));
+            }
+            if (recordSize < 4) throw new InvalidOperationException(L.T("RAW4 records cannot contain an intensity value"));
 
-            int drivesStart = offset + 160;
-            int dataStart = drivesStart + driveSize;
-            if (dataStart > data.Length) throw new InvalidOperationException("truncated RAW4 drive records");
+            long drivesStart = offset + 160;
+            if (driveSize > (long)data.Length - drivesStart) throw new InvalidOperationException(L.T("truncated RAW4 drive records"));
+            long dataStart = drivesStart + driveSize;
 
             double? twoThetaDrive = null;
-            int position = drivesStart;
+            long position = drivesStart;
             while (position < dataStart)
             {
                 uint kind;
-                int size;
+                long size;
                 Raw4Block(data, position, dataStart, out kind, out size);
                 if (kind == 50 && size >= 64)
                 {
                     string name = RawText(data, position + 12, position + 36);
                     if (name == "2Theta")
                     {
-                        twoThetaDrive = BitConverter.ToDouble(data, position + 56);
+                        double driveAngle = ReadFiniteDouble(data, position + 56, "RAW4 2Theta drive");
+                        twoThetaDrive = driveAngle;
                     }
                 }
                 position += size;
             }
-            if (twoThetaDrive.HasValue && Math.Abs(twoThetaDrive.Value - start) > 1e-6)
+            if (coupledScan && twoThetaDrive.HasValue && Math.Abs(twoThetaDrive.Value - start) > 1e-6)
             {
-                throw new InvalidOperationException("RAW4 2Theta drive contradicts the range start");
+                throw new InvalidOperationException(L.T("RAW4 2Theta drive contradicts the range start"));
             }
 
-            int dataEnd = dataStart + count * recordSize;
-            if (dataEnd > data.Length) throw new InvalidOperationException("truncated RAW4 intensity data");
-
-            double[] x = new double[count];
-            double[] y = new double[count];
-            for (int i = 0; i < count; i++)
+            if (recordSize > ((long)data.Length - dataStart) / count)
             {
-                x[i] = start + i * step;
-                y[i] = BitConverter.ToSingle(data, dataStart + i * recordSize);
+                throw new InvalidOperationException(L.T("truncated RAW4 intensity data"));
+            }
+            long dataEnd = dataStart + count * recordSize;
+            totalPoints += count;
+            if (totalPoints > MaxTotalScanPoints)
+            {
+                throw new InvalidOperationException(L.T("excessive total point count"));
+            }
+
+            double[] x = new double[(int)count];
+            double[] y = new double[(int)count];
+            for (int i = 0; i < (int)count; i++)
+            {
+                x[i] = GeneratedCoordinate(start, step, i, "RAW4 angle");
+                y[i] = ReadFiniteSingle(data, dataStart + (long)i * recordSize, "RAW4 intensity");
             }
 
             XrdScan scan = new XrdScan();
@@ -662,7 +1132,7 @@ namespace Xplore
 
         private static List<XrdScan> ParseRaw4(string path, byte[] data)
         {
-            if (data.Length < 61) throw new InvalidOperationException(path + ": truncated RAW4 header");
+            if (data.Length < 61) throw new InvalidOperationException(path + ": " + L.T("truncated RAW4 header"));
             Dictionary<string, string> shared = new Dictionary<string, string>();
             shared["raw_version"] = "RAW4.00";
             string date = RawText(data, 12, 24);
@@ -672,20 +1142,25 @@ namespace Xplore
 
             Dictionary<string, string> source = new Dictionary<string, string>();
             List<XrdScan> scans = new List<XrdScan>();
-            int offset = 61;
-            while (offset + 4 <= data.Length)
+            long totalPoints = 0;
+            long offset = 61;
+            while (offset >= 0 && offset <= (long)data.Length - 4)
             {
-                uint kind = BitConverter.ToUInt32(data, offset);
+                uint kind = ReadUInt32(data, offset, "RAW4 header");
                 if (kind == 0 || kind == 160)
                 {
-                    int next;
-                    XrdScan scan = ParseRaw4Range(data, offset, scans.Count, source, out next);
+                    if (scans.Count >= MaxScansPerFile)
+                    {
+                        throw new InvalidOperationException(path + ": " + L.T("excessive scan count"));
+                    }
+                    long next;
+                    XrdScan scan = ParseRaw4Range(data, offset, scans.Count, source, ref totalPoints, out next);
                     scans.Add(scan);
                     offset = next;
                     continue;
                 }
                 uint blockKind;
-                int size;
+                long size;
                 try
                 {
                     Raw4Block(data, offset, data.Length, out blockKind, out size);
@@ -716,7 +1191,7 @@ namespace Xplore
                 }
                 offset += size;
             }
-            if (scans.Count == 0) throw new InvalidOperationException(path + ": RAW4 measurement range is missing");
+            if (scans.Count == 0) throw new InvalidOperationException(path + ": " + L.T("RAW4 measurement range is missing"));
 
             for (int i = 0; i < scans.Count; i++)
             {
@@ -735,12 +1210,13 @@ namespace Xplore
         private static List<XrdScan> ParseRaw1(string path, byte[] data)
         {
             const int headerSize = 712;
-            if (data.Length < headerSize) throw new InvalidOperationException(path + ": truncated RAW1.01 header");
-            int rangeCount = (int)BitConverter.ToUInt32(data, 12);
-            if (rangeCount <= 0 || rangeCount > 4096)
+            if (data.Length < headerSize) throw new InvalidOperationException(path + ": " + L.T("truncated RAW1.01 header"));
+            long rangeCountValue = ReadUInt32(data, 12, path + " RAW1 range count");
+            if (rangeCountValue <= 0 || rangeCountValue > 4096)
             {
-                throw new InvalidOperationException(path + ": invalid RAW1.01 range count");
+                throw new InvalidOperationException(path + ": " + L.T("invalid RAW1.01 range count"));
             }
+            int rangeCount = (int)rangeCountValue;
             Dictionary<string, string> shared = new Dictionary<string, string>();
             shared["raw_version"] = "RAW1.01";
             string date = RawText(data, 0x10, 0x1A);
@@ -749,58 +1225,70 @@ namespace Xplore
             if (time.Length > 0) shared["time"] = time;
 
             List<XrdScan> scans = new List<XrdScan>();
-            int offset = headerSize;
+            long totalPoints = 0;
+            long offset = headerSize;
             for (int rangeIndex = 0; rangeIndex < rangeCount; rangeIndex++)
             {
-                if (offset + 260 > data.Length)
+                if (offset < 0 || offset > (long)data.Length - 260)
                 {
-                    throw new InvalidOperationException(path + ": truncated RAW1.01 range header " + (rangeIndex + 1));
+                    throw new InvalidOperationException(path + ": " + L.T("truncated RAW1.01 range header") + " " + (rangeIndex + 1));
                 }
-                int rangeHeaderSize = (int)BitConverter.ToUInt32(data, offset);
-                if (rangeHeaderSize < 260 || offset + rangeHeaderSize > data.Length)
+                long rangeHeaderSize = ReadUInt32(data, offset, path + " RAW1 range header size");
+                if (rangeHeaderSize < 260 || rangeHeaderSize > (long)data.Length - offset)
                 {
-                    throw new InvalidOperationException(path + ": invalid RAW1.01 range header size");
+                    throw new InvalidOperationException(path + ": " + L.T("invalid RAW1.01 range header size"));
                 }
-                int count = (int)BitConverter.ToUInt32(data, offset + 4);
-                double startTwoTheta = BitConverter.ToDouble(data, offset + 16);
-                double step = BitConverter.ToDouble(data, offset + 176);
-                float stepTime = BitConverter.ToSingle(data, offset + 192);
-                uint scanType = BitConverter.ToUInt32(data, offset + 196);
-                uint voltage = BitConverter.ToUInt32(data, offset + 224);
-                uint current = BitConverter.ToUInt32(data, offset + 228);
-                double wavelength = BitConverter.ToDouble(data, offset + 240);
-                uint varying = BitConverter.ToUInt32(data, offset + 248);
-                int recordSize = (int)BitConverter.ToUInt32(data, offset + 252);
-                int extraSize = (int)BitConverter.ToUInt32(data, offset + 256);
+                long count = ReadUInt32(data, offset + 4, path + " RAW1 point count");
+                double startTwoTheta = ReadFiniteDouble(data, offset + 16, path + " RAW1 start angle");
+                double step = ReadFiniteDouble(data, offset + 176, path + " RAW1 angle step");
+                float stepTime = BitConverter.ToSingle(data, (int)(offset + 192));
+                uint scanType = ReadUInt32(data, offset + 196, path + " RAW1 scan type");
+                uint voltage = ReadUInt32(data, offset + 224, path + " RAW1 voltage");
+                uint current = ReadUInt32(data, offset + 228, path + " RAW1 current");
+                double wavelength = BitConverter.ToDouble(data, (int)(offset + 240));
+                uint varying = ReadUInt32(data, offset + 248, path + " RAW1 varying fields");
+                long recordSize = ReadUInt32(data, offset + 252, path + " RAW1 record size");
+                long extraSize = ReadUInt32(data, offset + 256, path + " RAW1 extra size");
 
-                if (count <= 0 || double.IsNaN(startTwoTheta) || double.IsInfinity(startTwoTheta)
-                    || double.IsNaN(step) || double.IsInfinity(step) || step == 0)
+                if (count <= 0 || count > MaxBinaryPoints || step == 0)
                 {
-                    throw new InvalidOperationException(path + ": invalid RAW1.01 scan coordinates");
+                    throw new InvalidOperationException(path + ": " + L.T("invalid or excessive RAW1.01 scan coordinates"));
                 }
-                if (recordSize < 4) throw new InvalidOperationException(path + ": RAW1.01 record size is too small");
+                if (recordSize < 4) throw new InvalidOperationException(path + ": " + L.T("RAW1.01 record size is too small"));
                 bool hasMeasuredAngle = (varying & 1) != 0;
                 if (hasMeasuredAngle && recordSize < 12)
                 {
-                    throw new InvalidOperationException(path + ": RAW1.01 measured 2theta record is too small");
+                    throw new InvalidOperationException(path + ": " + L.T("RAW1.01 measured 2theta record is too small"));
                 }
-                int dataStart = offset + rangeHeaderSize + extraSize;
-                int dataEnd = dataStart + count * recordSize;
-                if (dataEnd > data.Length) throw new InvalidOperationException(path + ": truncated RAW1.01 intensity data");
-
-                double[] x = new double[count];
-                double[] y = new double[count];
-                for (int i = 0; i < count; i++)
+                if (extraSize > (long)data.Length - offset - rangeHeaderSize)
                 {
-                    int record = dataStart + i * recordSize;
-                    y[i] = BitConverter.ToSingle(data, record);
+                    throw new InvalidOperationException(path + ": " + L.T("truncated RAW1.01 extra data"));
+                }
+                long dataStart = offset + rangeHeaderSize + extraSize;
+                if (recordSize > ((long)data.Length - dataStart) / count)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("truncated RAW1.01 intensity data"));
+                }
+                long dataEnd = dataStart + count * recordSize;
+                totalPoints += count;
+                if (totalPoints > MaxTotalScanPoints)
+                {
+                    throw new InvalidOperationException(path + ": " + L.T("excessive total point count"));
+                }
+
+                double[] x = new double[(int)count];
+                double[] y = new double[(int)count];
+                for (int i = 0; i < (int)count; i++)
+                {
+                    long record = dataStart + (long)i * recordSize;
+                    y[i] = ReadFiniteSingle(data, record, path + " RAW1 intensity");
                     if (hasMeasuredAngle)
                     {
-                        x[i] = BitConverter.ToDouble(data, record + 4);
+                        x[i] = ReadFiniteDouble(data, record + 4, path + " RAW1 measured angle");
                     }
                     else
                     {
-                        x[i] = startTwoTheta + i * step;
+                        x[i] = GeneratedCoordinate(startTwoTheta, step, i, path + " RAW1 angle");
                     }
                 }
 
@@ -836,12 +1324,82 @@ namespace Xplore
             return scans;
         }
 
+        private static XrdScan ParseRigakuRaw(string path, byte[] data)
+        {
+            // Known Rigaku binary .raw layouts: (startAngle, endAngle, step, dataOffset).
+            // Different instruments/firmware versions use slightly different headers.
+            int[][] layouts =
+            {
+                new int[] { 0x0B92, 0x0B96, 0x0B9A, 0x0C56 },
+                new int[] { 0x0B8E, 0x0B92, 0x0B96, 0x0C52 },
+                new int[] { 0x0B96, 0x0B9A, 0x0B9E, 0x0C5A },
+            };
+            for (int l = 0; l < layouts.Length; l++)
+            {
+                try
+                {
+                    XrdScan scan = TryRigakuLayout(path, data, layouts[l][0], layouts[l][1], layouts[l][2], layouts[l][3]);
+                    if (scan != null) return scan;
+                }
+                catch (InvalidOperationException)
+                {
+                    // This layout does not fit the file; try the next known layout.
+                }
+            }
+            return null;
+        }
+
+        private static XrdScan TryRigakuLayout(string path, byte[] data, int startOff, int endOff, int stepOff, int dataOff)
+        {
+            if (dataOff < 0 || dataOff > data.Length - 4) return null;
+            float start = ReadFiniteSingle(data, startOff, "Rigaku start angle");
+            float end = ReadFiniteSingle(data, endOff, "Rigaku end angle");
+            float step = ReadFiniteSingle(data, stepOff, "Rigaku angle step");
+            if (end < start || step <= 0) return null;
+            double pointCountValue = Math.Round((end - start) / step) + 1.0;
+            if (double.IsNaN(pointCountValue) || double.IsInfinity(pointCountValue) ||
+                pointCountValue < 3.0 || pointCountValue > MaxBinaryPoints) return null;
+            int numPoints = (int)pointCountValue;
+            if ((long)dataOff + (long)numPoints * 4 > data.Length) return null;
+            return BuildRigakuScan(path, data, start, end, step, numPoints, dataOff);
+        }
+
+        private static XrdScan BuildRigakuScan(string path, byte[] data, float start, float end, float step, int numPoints, int dataOff)
+        {
+            if (numPoints < 3 || numPoints > MaxBinaryPoints || dataOff < 0 ||
+                (long)dataOff + (long)numPoints * 4 > data.Length)
+            {
+                return null;
+            }
+            double[] x = new double[numPoints];
+            double[] y = new double[numPoints];
+            for (int i = 0; i < numPoints; i++)
+            {
+                x[i] = GeneratedCoordinate(start, step, i, "Rigaku angle");
+                y[i] = ReadFiniteSingle(data, dataOff + (long)i * 4, "Rigaku intensity");
+            }
+            XrdScan scan = new XrdScan();
+            scan.X = x;
+            scan.Y = y;
+            scan.Label = Path.GetFileNameWithoutExtension(path);
+            scan.SourceFile = path;
+            scan.Metadata["raw_version"] = "Rigaku raw";
+            scan.Metadata["points"] = numPoints.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            scan.Metadata["start_deg"] = FormatInvariant(start);
+            scan.Metadata["step_deg"] = FormatInvariant(step);
+            return scan;
+        }
+
         // ------------------------------------------------------------------
         // PANalytical .xrdml
         // ------------------------------------------------------------------
 
         private static List<double> XrdmlPositions(XElement positionElement, int pointCount, string axis)
         {
+            if (pointCount <= 0 || pointCount > MaxBinaryPoints)
+            {
+                throw new InvalidOperationException(L.F("positions[{0}] has an invalid or excessive point count", axis));
+            }
             XElement listed = Child(positionElement, "listPositions");
             if (listed != null)
             {
@@ -849,7 +1407,7 @@ namespace Xplore
                 if (values.Count != pointCount)
                 {
                     throw new InvalidOperationException(
-                        "positions[" + axis + "] has " + values.Count + " values but " + pointCount + " intensities");
+                        L.F("positions[{0}] has {1} values but {2} intensities", axis, values.Count, pointCount));
                 }
                 return values;
             }
@@ -868,7 +1426,9 @@ namespace Xplore
                 {
                     for (int i = 0; i < pointCount; i++)
                     {
-                        values.Add(start + (end - start) * i / (pointCount - 1));
+                        double value = start + (end - start) * i / (pointCount - 1);
+                        EnsureFinite(value, "positions[" + axis + "]");
+                        values.Add(value);
                     }
                 }
                 return values;
@@ -884,14 +1444,19 @@ namespace Xplore
             return null;
         }
 
+        private static bool IsTwoThetaAxisName(string axis)
+        {
+            string lower = (axis ?? "").Trim().ToLowerInvariant();
+            return lower.Contains("2theta") || lower.Contains("twotheta");
+        }
+
         private static List<double> XrdmlTwoTheta(XElement dataPoints, int pointCount, string fileName, int scanNumber)
         {
             List<XElement> positions = Children(dataPoints, "positions").ToList();
             for (int i = 0; i < positions.Count; i++)
             {
                 string axis = Attr(positions[i], "axis");
-                string lower = axis.ToLowerInvariant();
-                if (lower == "2theta" || lower == "twotheta" || lower.Contains("2theta"))
+                if (IsTwoThetaAxisName(axis))
                 {
                     List<double> values = XrdmlPositions(positions[i], pointCount, axis);
                     if (values != null) return values;
@@ -899,8 +1464,11 @@ namespace Xplore
             }
             for (int i = 0; i < positions.Count; i++)
             {
+                // Only axis-less position blocks may be used as a fallback;
+                // a named non-2Theta axis (Omega, Phi, Chi, ...) must never be
+                // silently reported as 2theta.
                 string axis = Attr(positions[i], "axis");
-                if (Child(positions[i], "commonPosition") == null)
+                if (axis.Trim().Length == 0 && Child(positions[i], "commonPosition") == null)
                 {
                     List<double> values = XrdmlPositions(positions[i], pointCount, axis);
                     if (values != null) return values;
@@ -911,10 +1479,19 @@ namespace Xplore
 
         private static List<XrdScan> ReadXrdml(string path)
         {
+            FileInfo fileInfo = new FileInfo(path);
+            if (fileInfo.Exists && fileInfo.Length > MaxXrdmlBytes)
+            {
+                throw new InvalidOperationException(path + ": " + L.T("file exceeds the input size limit"));
+            }
             XDocument doc;
             try
             {
-                doc = XDocument.Load(path);
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (XmlReader reader = XmlReader.Create(stream, CreateXmlReaderSettings()))
+                {
+                    doc = XDocument.Load(reader);
+                }
             }
             catch (Exception ex)
             {
@@ -932,6 +1509,10 @@ namespace Xplore
             if (scanElements.Count == 0)
             {
                 throw new InvalidOperationException(path + ": " + L.T("no scan element found"));
+            }
+            if (scanElements.Count > MaxScansPerFile)
+            {
+                throw new InvalidOperationException(path + ": " + L.T("excessive scan count"));
             }
 
             Dictionary<string, string> shared = new Dictionary<string, string>();
@@ -966,6 +1547,7 @@ namespace Xplore
             }
 
             List<XrdScan> scans = new List<XrdScan>();
+            long totalPoints = 0;
             for (int scanIndex = 0; scanIndex < scanElements.Count; scanIndex++)
             {
                 XElement scanElement = scanElements[scanIndex];
@@ -998,11 +1580,15 @@ namespace Xplore
                         if (attenuation.Count != counts.Count)
                         {
                             throw new InvalidOperationException(
-                                fileName + ": scan " + scanNumber +
-                                " beamAttenuationFactors length does not match counts");
+                                fileName + ": " + L.F("scan {0} beamAttenuationFactors length does not match counts", scanNumber));
                         }
                         intensities = new List<double>(counts.Count);
-                        for (int i = 0; i < counts.Count; i++) intensities.Add(counts[i] * attenuation[i]);
+                        for (int i = 0; i < counts.Count; i++)
+                        {
+                            double value = counts[i] * attenuation[i];
+                            EnsureFinite(value, "scan " + scanNumber + " intensity");
+                            intensities.Add(value);
+                        }
                     }
                     else
                     {
@@ -1018,6 +1604,11 @@ namespace Xplore
                 {
                     throw new InvalidOperationException(
                         fileName + ": " + L.F("scan {0} contains no data points", scanNumber));
+                }
+                totalPoints += intensities.Count;
+                if (totalPoints > MaxTotalScanPoints)
+                {
+                    throw new InvalidOperationException(fileName + ": " + L.T("excessive total point count"));
                 }
                 List<double> twoTheta = XrdmlTwoTheta(dataPoints, intensities.Count, fileName, scanNumber);
 
@@ -1098,7 +1689,15 @@ namespace Xplore
 
         private static string DecodeTextFile(string path)
         {
-            byte[] bytes = File.ReadAllBytes(path);
+            byte[] bytes = ReadBoundedBytes(path, MaxTextScanBytes);
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            {
+                return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            {
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+            }
             int offset = 0;
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) offset = 3;
             try
@@ -1112,14 +1711,26 @@ namespace Xplore
             }
         }
 
-        private static XrdScan ReadCsvScan(string path)
+        private static bool IsTextComment(string line)
+        {
+            string trimmed = line.TrimStart();
+            return trimmed.StartsWith("#") || trimmed.StartsWith("//") || trimmed.StartsWith("*") || trimmed.StartsWith(";");
+        }
+
+        private static string[] SplitTextFields(string line)
+        {
+            return line.Replace(",", " ").Replace(";", " ").Replace("\t", " ").Split(
+                new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        private static XrdScan ReadTextScan(string path)
         {
             string text = DecodeTextFile(path);
             string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             int firstLine = -1;
             for (int i = 0; i < lines.Length; i++)
             {
-                if (lines[i].Trim().Length > 0)
+                if (lines[i].Trim().Length > 0 && !IsTextComment(lines[i]))
                 {
                     firstLine = i;
                     break;
@@ -1135,8 +1746,8 @@ namespace Xplore
             }
             int xIndex = -1;
             int yIndex = -1;
-            string[] xNames = { "2theta_deg", "2theta", "two_theta" };
-            string[] yNames = { "intensity", "intensity_original" };
+            string[] xNames = { "2theta_deg", "2theta", "two_theta", "twotheta", "angle", "th", "2th" };
+            string[] yNames = { "intensity", "intensity_original", "counts", "y", "i" };
             for (int n = 0; n < xNames.Length && xIndex < 0; n++)
             {
                 for (int i = 0; i < normalized.Length; i++)
@@ -1159,33 +1770,59 @@ namespace Xplore
                 for (int lineIndex = firstLine + 1; lineIndex < lines.Length; lineIndex++)
                 {
                     string line = lines[lineIndex];
-                    if (line.Trim().Length == 0) continue;
+                    if (line.Trim().Length == 0 || IsTextComment(line)) continue;
                     string[] fields = SplitCsvLine(line);
-                    if (fields.Length <= Math.Max(xIndex, yIndex)) continue;
-                    string xText = fields[xIndex].Trim();
-                    string yText = fields[yIndex].Trim();
-                    if (xText.Length == 0 && yText.Length == 0) continue;
-                    xs.Add(ParseDouble(xText, path + " line " + (lineIndex + 1)));
-                    ys.Add(ParseDouble(yText, path + " line " + (lineIndex + 1)));
+                    if (fields.Length <= Math.Max(xIndex, yIndex))
+                    {
+                        throw new InvalidOperationException(L.F("{0} line {1}: expected at least {2} columns, found {3}",
+                            path, lineIndex + 1, Math.Max(xIndex, yIndex) + 1, fields.Length));
+                    }
+                    if (xs.Count >= MaxBinaryPoints)
+                    {
+                        throw new InvalidOperationException(path + ": " + L.T("excessive point count"));
+                    }
+                    xs.Add(ParseDouble(fields[xIndex].Trim(), path + " line " + (lineIndex + 1)));
+                    ys.Add(ParseDouble(fields[yIndex].Trim(), path + " line " + (lineIndex + 1)));
                 }
             }
             else
             {
-                // Fallback for headerless / comment-header two-column CSV or XY exports.
+                // Headerless / comment-header CSV, XY and Rigaku .ras exports.
+                // Permit a bounded number of non-numeric header lines before
+                // the first data row; after that every bad row is an error.
+                int dataStart = firstLine;
+                bool started = false;
+                int headerLines = 0;
                 for (int lineIndex = firstLine; lineIndex < lines.Length; lineIndex++)
                 {
-                    string line = lines[lineIndex].Trim();
-                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith("//")) continue;
-                    string[] tokens = line.Replace(",", " ").Replace(";", " ").Replace("\t", " ").Split(
-                        new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (tokens.Length < 2) continue;
-                    double x;
-                    double y;
-                    if (!double.TryParse(tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x)) continue;
-                    if (!double.TryParse(tokens[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y)) continue;
-                    if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y)) continue;
-                    xs.Add(x);
-                    ys.Add(y);
+                    string line = lines[lineIndex];
+                    if (line.Trim().Length == 0 || IsTextComment(line)) continue;
+                    string[] tokens = SplitTextFields(line);
+                    double firstValue;
+                    bool numericFirst = tokens.Length > 0 && double.TryParse(
+                        tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out firstValue);
+                    if (!started && !numericFirst)
+                    {
+                        if (++headerLines > 32)
+                        {
+                            throw new InvalidOperationException(L.F(
+                                "{0} line {1}: too many non-numeric header lines before data", path, lineIndex + 1));
+                        }
+                        continue;
+                    }
+                    started = true;
+                    if (tokens.Length < 2)
+                    {
+                        throw new InvalidOperationException(L.F("{0} line {1}: expected at least 2 columns, found {2}",
+                            path, lineIndex + 1, tokens.Length));
+                    }
+                    if (xs.Count >= MaxBinaryPoints)
+                    {
+                        throw new InvalidOperationException(path + ": " + L.T("excessive point count"));
+                    }
+                    string context = path + " line " + (lineIndex + 1);
+                    xs.Add(ParseDouble(tokens[0], context));
+                    ys.Add(ParseDouble(tokens[1], context));
                 }
                 if (xs.Count == 0)
                 {
@@ -1213,19 +1850,19 @@ namespace Xplore
 
         public static void WriteTwoColumnCsv(string path, double[] x, double[] y)
         {
-            using (StreamWriter writer = new StreamWriter(path, false, new UTF8Encoding(true)))
+            AtomicFileUtility.WriteText(path, new UTF8Encoding(true), delegate(StreamWriter writer)
             {
                 writer.WriteLine("2theta_deg,intensity");
                 for (int i = 0; i < x.Length; i++)
                 {
                     writer.WriteLine(FormatInvariant(x[i]) + "," + FormatInvariant(y[i]));
                 }
-            }
+            });
         }
 
         public static void WriteCorrectedCsv(string path, double[] x, BaselineResult result)
         {
-            using (StreamWriter writer = new StreamWriter(path, false, new UTF8Encoding(true)))
+            AtomicFileUtility.WriteText(path, new UTF8Encoding(true), delegate(StreamWriter writer)
             {
                 writer.WriteLine("2theta_deg,intensity_original,intensity_baseline,intensity_corrected,intensity_smoothed");
                 for (int i = 0; i < x.Length; i++)
@@ -1237,7 +1874,7 @@ namespace Xplore
                         FormatInvariant(result.Corrected[i]) + "," +
                         FormatInvariant(result.Smoothed[i]));
                 }
-            }
+            });
         }
 
         private static string JsonEscape(string text)
@@ -1258,7 +1895,7 @@ namespace Xplore
             return sb.ToString();
         }
 
-        public static void WriteMetadataJson(string path, XrdScan scan, int scanNumber, int scanCount)
+        private static string BuildMetadataJson(XrdScan scan, int scanNumber, int scanCount)
         {
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("{");
@@ -1275,7 +1912,12 @@ namespace Xplore
             sb.Append("  \"scan_number\": ").Append(scanNumber.ToString(CultureInfo.InvariantCulture)).AppendLine(",");
             sb.Append("  \"scan_count\": ").Append(scanCount.ToString(CultureInfo.InvariantCulture)).AppendLine();
             sb.AppendLine("}");
-            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            return sb.ToString();
+        }
+
+        public static void WriteMetadataJson(string path, XrdScan scan, int scanNumber, int scanCount)
+        {
+            AtomicFileUtility.WriteAllText(path, BuildMetadataJson(scan, scanNumber, scanCount), new UTF8Encoding(false));
         }
 
         // ------------------------------------------------------------------
@@ -1296,11 +1938,17 @@ namespace Xplore
 
         public static List<string> FindInputFiles(string inputDir, bool recursive)
         {
+            return FindInputFiles(inputDir, recursive, CancellationToken.None);
+        }
+
+        private static List<string> FindInputFiles(string inputDir, bool recursive, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
             SearchOption option = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-            string[] all = Directory.GetFiles(inputDir, "*.*", option);
             Dictionary<string, string> bestByKey = new Dictionary<string, string>();
-            foreach (string file in all)
+            foreach (string file in Directory.EnumerateFiles(inputDir, "*.*", option))
             {
+                token.ThrowIfCancellationRequested();
                 string ext = Path.GetExtension(file).ToLowerInvariant();
                 if (!SuffixPriority.ContainsKey(ext)) continue;
                 string key = Path.GetDirectoryName(file).ToLowerInvariant() + "|" +
@@ -1313,7 +1961,9 @@ namespace Xplore
                 }
             }
             List<string> selected = bestByKey.Values.ToList();
+            token.ThrowIfCancellationRequested();
             selected.Sort(StringComparer.OrdinalIgnoreCase);
+            token.ThrowIfCancellationRequested();
             return selected;
         }
 
@@ -1324,25 +1974,56 @@ namespace Xplore
             bool writeMetadata,
             Action<string> log)
         {
+            return ConvertDirectory(inputDir, outputDir, recursive, writeMetadata, log, false, CancellationToken.None);
+        }
+
+        public static XrdConvertSummary ConvertDirectory(
+            string inputDir,
+            string outputDir,
+            bool recursive,
+            bool writeMetadata,
+            Action<string> log,
+            bool overwriteExisting)
+        {
+            return ConvertDirectory(inputDir, outputDir, recursive, writeMetadata, log, overwriteExisting, CancellationToken.None);
+        }
+
+        public static XrdConvertSummary ConvertDirectory(
+            string inputDir,
+            string outputDir,
+            bool recursive,
+            bool writeMetadata,
+            Action<string> log,
+            bool overwriteExisting,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
             string inputFull = Path.GetFullPath(inputDir);
             string outputFull = Path.GetFullPath(outputDir);
             if (!Directory.Exists(inputFull))
             {
                 throw new InvalidOperationException(L.T("Input folder does not exist: ") + inputFull);
             }
+            token.ThrowIfCancellationRequested();
             Directory.CreateDirectory(outputFull);
-            List<string> files = FindInputFiles(inputFull, recursive);
+            token.ThrowIfCancellationRequested();
+            List<string> files = FindInputFiles(inputFull, recursive, token);
             XrdConvertSummary summary = new XrdConvertSummary();
             if (files.Count == 0)
             {
+                token.ThrowIfCancellationRequested();
                 if (log != null) log(L.F("No .brml/.raw/.xrdml files found in: {0}", inputFull));
                 return summary;
             }
+            HashSet<string> claimedOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string file in files)
             {
+                token.ThrowIfCancellationRequested();
                 try
                 {
+                    token.ThrowIfCancellationRequested();
                     List<XrdScan> scans = ReadScans(file);
+                    token.ThrowIfCancellationRequested();
                     string relative = MakeRelative(inputFull, file);
                     string relativeDir = recursive ? Path.GetDirectoryName(relative) : "";
                     string targetDir = string.IsNullOrEmpty(relativeDir)
@@ -1352,29 +2033,109 @@ namespace Xplore
                     string stem = Path.GetFileNameWithoutExtension(file);
                     for (int i = 0; i < scans.Count; i++)
                     {
-                        string name = scans.Count == 1 ? stem : stem + "_scan" + (i + 1).ToString(CultureInfo.InvariantCulture);
-                        string csvPath = Path.Combine(targetDir, name + ".csv");
-                        WriteTwoColumnCsv(csvPath, scans[i].X, scans[i].Y);
+                        token.ThrowIfCancellationRequested();
+                        string baseName = scans.Count == 1 ? stem : stem + "_scan" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                        string outputName = baseName;
+                        string csvPath = Path.Combine(targetDir, outputName + ".csv");
+                        string jsonPath = writeMetadata ? Path.Combine(targetDir, outputName + ".metadata.json") : null;
+                        int collision = 1;
+                        while (claimedOutputs.Contains(csvPath) || (jsonPath != null && claimedOutputs.Contains(jsonPath)))
+                        {
+                            // Another input in this run already claimed this output
+                            // name (e.g. sample.brml scan 1 -> sample_scan1.csv and a
+                            // separate sample_scan1.raw). Disambiguate instead of
+                            // silently overwriting or skipping a distinct result.
+                            string extTag = Path.GetExtension(file).TrimStart('.').ToLowerInvariant();
+                            if (extTag.Length == 0) extTag = "alt";
+                            outputName = baseName + "_" + extTag +
+                                (collision == 1 ? "" : "_" + collision.ToString(CultureInfo.InvariantCulture));
+                            csvPath = Path.Combine(targetDir, outputName + ".csv");
+                            jsonPath = writeMetadata ? Path.Combine(targetDir, outputName + ".metadata.json") : null;
+                            collision++;
+                        }
+                        if (!overwriteExisting && (File.Exists(csvPath) || (jsonPath != null && File.Exists(jsonPath))))
+                        {
+                            string existing = File.Exists(csvPath) ? csvPath : jsonPath;
+                            if (log != null)
+                            {
+                                log(L.F("[skip] {0}: target already exists (overwrite disabled): {1}",
+                                    Path.GetFileName(file), existing));
+                            }
+                            continue;
+                        }
+                        claimedOutputs.Add(csvPath);
+                        if (jsonPath != null) claimedOutputs.Add(jsonPath);
+
+                        StagedFileWrite csvWrite = NewStagedFile(csvPath);
+                        StagedFileWrite jsonWrite = jsonPath == null ? null : NewStagedFile(jsonPath);
+                        try
+                        {
+                            // Stage both outputs before touching either destination.
+                            // This catches serialization/write failures without
+                            // leaving a new CSV next to an old metadata JSON.
+                            token.ThrowIfCancellationRequested();
+                            csvWrite.TempPath = AtomicFileUtility.StageText(csvPath, new UTF8Encoding(true),
+                                delegate(StreamWriter writer)
+                                {
+                                    writer.WriteLine("2theta_deg,intensity");
+                                    for (int p = 0; p < scans[i].X.Length; p++)
+                                    {
+                                        writer.WriteLine(FormatInvariant(scans[i].X[p]) + "," + FormatInvariant(scans[i].Y[p]));
+                                    }
+                                });
+                            token.ThrowIfCancellationRequested();
+                            if (jsonWrite != null)
+                            {
+                                string metadata = BuildMetadataJson(scans[i], i + 1, scans.Count);
+                                token.ThrowIfCancellationRequested();
+                                jsonWrite.TempPath = AtomicFileUtility.StageText(jsonPath, new UTF8Encoding(false),
+                                    delegate(StreamWriter writer) { writer.Write(metadata); });
+                                token.ThrowIfCancellationRequested();
+                            }
+                            AtomicFileUtility.CommitPair(csvWrite, jsonWrite);
+                            token.ThrowIfCancellationRequested();
+                        }
+                        finally
+                        {
+                            AtomicFileUtility.DeleteStagingFiles(csvWrite, jsonWrite);
+                        }
                         summary.CsvCount++;
+                        token.ThrowIfCancellationRequested();
                         if (log != null)
                         {
                             log(L.F("{0} -> {1}: {2} points",
-                                Path.GetFileName(file), name + ".csv", scans[i].X.Length));
-                        }
-                        if (writeMetadata)
-                        {
-                            string jsonPath = Path.Combine(targetDir, name + ".metadata.json");
-                            WriteMetadataJson(jsonPath, scans[i], i + 1, scans.Count);
+                                Path.GetFileName(file), outputName + ".csv", scans[i].X.Length));
                         }
                     }
+                    token.ThrowIfCancellationRequested();
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
                     summary.Failures.Add(new KeyValuePair<string, string>(Path.GetFileName(file), ex.Message));
                     if (log != null) log(L.F("[error] {0}: {1}", Path.GetFileName(file), ex.Message));
                 }
+                token.ThrowIfCancellationRequested();
             }
+            token.ThrowIfCancellationRequested();
             return summary;
+        }
+
+        private static StagedFileWrite NewStagedFile(string path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string directory = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(directory)) directory = ".";
+            string suffix = "." + Guid.NewGuid().ToString("N");
+            return new StagedFileWrite
+            {
+                TargetPath = fullPath,
+                TempPath = Path.Combine(directory, "." + Path.GetFileName(fullPath) + suffix + ".tmp"),
+                BackupPath = Path.Combine(directory, "." + Path.GetFileName(fullPath) + suffix + ".bak")
+            };
         }
     }
 }

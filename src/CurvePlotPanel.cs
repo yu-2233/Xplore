@@ -1,23 +1,29 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
+using System.IO;
 using System.Windows.Forms;
 
 namespace Xplore
 {
     public sealed class CurvePlotPanel : Control
     {
-        private static readonly Color OriginalColor = Color.FromArgb(90, 90, 90);
-        private static readonly Color BaselineColor = Color.FromArgb(214, 39, 40);
-        private static readonly Color CorrectedColor = Color.FromArgb(120, 120, 120);
-        private static readonly Color SmoothedColor = Color.FromArgb(0, 128, 128);
-        private static readonly Color GridColor = Color.FromArgb(232, 232, 232);
-        private static readonly Color AxisColor = Color.FromArgb(90, 90, 90);
-        private static readonly Color TextColor = Color.FromArgb(35, 35, 35);
+        private static readonly Color OriginalColor = Theme.PlotOriginal;
+        private static readonly Color BaselineColor = Theme.PlotBaseline;
+        private static readonly Color CorrectedColor = Theme.PlotCorrected;
+        private static readonly Color SmoothedColor = Theme.PlotSmoothed;
+        private static readonly Color GridColor = Theme.PlotGrid;
+        private static readonly Color AxisColor = Theme.PlotAxis;
+        private static readonly Color TextColor = Theme.PlotText;
 
+        private double[] _overlayX;
+        private double[] _overlayY;
+        private string _overlayLabel = "";
+        private bool _showOverlay;
         private double[] _x;
         private BaselineResult _result;
         private bool _showBaseline = true;
@@ -69,30 +75,34 @@ namespace Xplore
 
         public void SetData(double[] x, BaselineResult result)
         {
+            string error;
+            if (!TryValidateData(x, result, out error))
+            {
+                ClearData();
+                throw new ArgumentException(error, "x/result");
+            }
+            double min;
+            double max;
+            if (!TryComputePaddedRange(x, out min, out max))
+            {
+                ClearData();
+                throw new ArgumentException(L.T("The X range is too extreme to plot safely."), "x");
+            }
+
             bool hadData = _hasData;
             double oldMin = _viewMin;
             double oldMax = _viewMax;
             _x = x;
             _result = result;
-            _hasData = x != null && result != null && x.Length > 0;
+            _hasData = true;
+            _fullMin = min;
+            _fullMax = max;
             _hoverIndex = -1;
-            if (!_hasData)
-            {
-                Invalidate();
-                return;
-            }
-            double min = x[0];
-            double max = x[x.Length - 1];
-            if (max < min) { double tmp = min; min = max; max = tmp; }
-            double span = max - min;
-            if (span <= 0.0) span = 1.0;
-            double pad = span * 0.02;
-            _fullMin = min - pad;
-            _fullMax = max + pad;
-            if (hadData && oldMax > oldMin && oldMax > _fullMin && oldMin < _fullMax)
+            if (hadData && IsValidView(oldMin, oldMax) && oldMax > _fullMin && oldMin < _fullMax)
             {
                 _viewMin = oldMin;
                 _viewMax = oldMax;
+                ClampViewToFullRange();
                 Invalidate();
             }
             else
@@ -101,8 +111,112 @@ namespace Xplore
             }
         }
 
+        private static bool TryValidateData(double[] x, BaselineResult result, out string error)
+        {
+            error = "";
+            if (x == null || x.Length == 0)
+            {
+                error = L.T("X data is empty.");
+                return false;
+            }
+            if (result == null || result.Original == null || result.Baseline == null ||
+                result.Corrected == null || result.Smoothed == null)
+            {
+                error = L.T("The processing result is incomplete.");
+                return false;
+            }
+            int length = x.Length;
+            if (result.Original.Length != length || result.Baseline.Length != length ||
+                result.Corrected.Length != length || result.Smoothed.Length != length)
+            {
+                error = L.T("X and processing result arrays must have the same length.");
+                return false;
+            }
+            if (!IsFiniteArray(x) || !IsFiniteArray(result.Original) ||
+                !IsFiniteArray(result.Baseline) || !IsFiniteArray(result.Corrected) ||
+                !IsFiniteArray(result.Smoothed))
+            {
+                error = L.T("Plot data must contain only finite values.");
+                return false;
+            }
+            return true;
+        }
+
+        private static bool IsFiniteArray(double[] values)
+        {
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (double.IsNaN(values[i]) || double.IsInfinity(values[i])) return false;
+            }
+            return true;
+        }
+
+        private static bool TryComputePaddedRange(double[] values, out double min, out double max)
+        {
+            min = 0.0;
+            max = 0.0;
+            if (values == null || values.Length == 0) return false;
+            min = values[0];
+            max = values[0];
+            for (int i = 1; i < values.Length; i++)
+            {
+                double value = values[i];
+                if (double.IsNaN(value) || double.IsInfinity(value)) return false;
+                if (value < min) min = value;
+                if (value > max) max = value;
+            }
+            double span = max - min;
+            if (double.IsNaN(span) || double.IsInfinity(span)) return false;
+            double pad = span > 0.0 ? span * 0.02 : Math.Max(1.0, Math.Abs(min) * 0.02);
+            if (double.IsNaN(pad) || double.IsInfinity(pad)) return false;
+            min -= pad;
+            max += pad;
+            return IsValidView(min, max);
+        }
+
+        private static bool IsValidView(double min, double max)
+        {
+            double span = max - min;
+            return !double.IsNaN(min) && !double.IsInfinity(min) &&
+                   !double.IsNaN(max) && !double.IsInfinity(max) &&
+                   !double.IsNaN(span) && !double.IsInfinity(span) && max > min;
+        }
+
+        private void ClampViewToFullRange()
+        {
+            if (!_hasData || !IsValidView(_fullMin, _fullMax)) return;
+            if (!IsValidView(_viewMin, _viewMax))
+            {
+                ResetView();
+                return;
+            }
+            double fullSpan = _fullMax - _fullMin;
+            double viewSpan = _viewMax - _viewMin;
+            if (viewSpan > fullSpan)
+            {
+                double center = _viewMin + viewSpan * 0.5;
+                if (double.IsNaN(center) || double.IsInfinity(center)) center = _fullMin + fullSpan * 0.5;
+                _viewMin = center - fullSpan * 0.5;
+                _viewMax = center + fullSpan * 0.5;
+            }
+            if (_viewMin < _fullMin)
+            {
+                double delta = _fullMin - _viewMin;
+                _viewMin += delta;
+                _viewMax += delta;
+            }
+            if (_viewMax > _fullMax)
+            {
+                double delta = _viewMax - _fullMax;
+                _viewMin -= delta;
+                _viewMax -= delta;
+            }
+            if (!IsValidView(_viewMin, _viewMax)) ResetView();
+        }
+
         public void ClearData()
         {
+            ClearOverlay();
             _x = null;
             _result = null;
             _hasData = false;
@@ -111,17 +225,33 @@ namespace Xplore
             RaiseHoverText("");
         }
 
+public void SetOverlay(double[] x, double[] y, string label)
+        {
+            if (x == null || y == null || x.Length == 0 || x.Length != y.Length ||
+                !IsFiniteArray(x) || !IsFiniteArray(y))
+            {
+                ClearOverlay();
+                return;
+            }
+            _overlayX = x;
+            _overlayY = y;
+            _overlayLabel = label ?? "";
+            _showOverlay = true;
+            Invalidate();
+        }
+
+        public void ClearOverlay()
+        {
+            _overlayX = null;
+            _overlayY = null;
+            _overlayLabel = "";
+            _showOverlay = false;
+            Invalidate();
+        }
+
         public void ResetView()
         {
-            if (!_hasData) return;
-            double min = _x[0];
-            double max = _x[_x.Length - 1];
-            if (max < min) { double tmp = min; min = max; max = tmp; }
-            double span = max - min;
-            if (span <= 0.0) span = 1.0;
-            double pad = span * 0.02;
-            _fullMin = min - pad;
-            _fullMax = max + pad;
+            if (!_hasData || !IsValidView(_fullMin, _fullMax)) return;
             _viewMin = _fullMin;
             _viewMax = _fullMax;
             Invalidate();
@@ -152,12 +282,14 @@ namespace Xplore
             double factor = e.Delta > 0 ? 1.2 : 1.0 / 1.2;
             double newSpan = span / factor;
             double minSpan = fullSpan / 20000.0;
-            double maxSpan = fullSpan * 2.0;
+            if (minSpan <= 0.0 || double.IsNaN(minSpan)) minSpan = fullSpan;
+            double maxSpan = fullSpan;
             if (newSpan < minSpan) newSpan = minSpan;
             if (newSpan > maxSpan) newSpan = maxSpan;
             double newMin = anchor - ratio * newSpan;
             _viewMin = newMin;
             _viewMax = newMin + newSpan;
+            ClampViewToFullRange();
             UpdateHover(e.Location);
             Invalidate();
         }
@@ -192,6 +324,7 @@ namespace Xplore
                 double delta = -(e.X - _dragStartX) * span / Math.Max(1.0, topPlot.Width);
                 _viewMin = _dragMin + delta;
                 _viewMax = _dragMax + delta;
+                ClampViewToFullRange();
                 Invalidate();
             }
             UpdateHover(e.Location);
@@ -234,6 +367,10 @@ namespace Xplore
             {
                 RaiseHoverText("");
                 return;
+            }
+            if (!IsValidView(_viewMin, _viewMax))
+            {
+                ResetView();
             }
             RectangleF topPlot;
             RectangleF bottomPlot;
@@ -288,19 +425,77 @@ namespace Xplore
             Render(e.Graphics, ClientSize.Width, ClientSize.Height, 1f);
         }
 
-        public void SavePlotPng(string path, int width, int height)
+        public void SavePlotEmf(string path, int width, int height)
         {
-            using (Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-            using (Graphics graphics = Graphics.FromImage(bitmap))
+            if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException("width/height");
+            XrdAtomicIO.WriteAtomic(path, temp =>
             {
-                float scale = Math.Min(width / 1000f, height / 650f);
-                if (scale < 1f) scale = 1f;
-                if (scale > 2.2f) scale = 2.2f;
-                Render(graphics, width, height, scale);
-                bitmap.Save(path, ImageFormat.Png);
-            }
+                using (Graphics reference = CreateGraphics())
+                {
+                    IntPtr hdc = reference.GetHdc();
+                    try
+                    {
+                        using (Metafile metafile = new Metafile(temp, hdc, new Rectangle(0, 0, width, height), MetafileFrameUnit.Pixel))
+                        using (Graphics graphics = Graphics.FromImage(metafile))
+                        {
+                            float scale = Math.Min(width / 1000f, height / 650f);
+                            if (scale < 1f) scale = 1f;
+                            if (scale > 3f) scale = 3f;
+                            Render(graphics, width, height, scale);
+                        }
+                    }
+                    finally
+                    {
+                        reference.ReleaseHdc(hdc);
+                    }
+                }
+            });
         }
 
+        public void SavePlotPng(string path, int width, int height)
+        {
+            if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException("width/height");
+            XrdAtomicIO.WriteAtomic(path, temp =>
+            {
+                using (Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+                using (Graphics graphics = Graphics.FromImage(bitmap))
+                {
+                    float scale = Math.Min(width / 1000f, height / 650f);
+                    if (scale < 1f) scale = 1f;
+                    if (scale > 2.2f) scale = 2.2f;
+                    Render(graphics, width, height, scale);
+                    bitmap.Save(temp, ImageFormat.Png);
+                }
+            });
+        }
+
+        private void DrawOverlaySeries(Graphics g, RectangleF plot, double[] ox, double[] oy, Color color, float thickness, double yMin, double yMax, double xMin, double xMax)
+{
+    if (ox == null || oy == null || ox.Length < 2) return;
+    double xSpan = xMax - xMin;
+    double ySpan = yMax - yMin;
+    if (xSpan <= 0 || ySpan <= 0 || double.IsInfinity(xSpan) || double.IsInfinity(ySpan) ||
+        double.IsNaN(xSpan) || double.IsNaN(ySpan)) return;
+    List<PointF> pts = new List<PointF>();
+    for (int i = 0; i < ox.Length; i++)
+    {
+        if (ox[i] < xMin || ox[i] > xMax) continue;
+        float px = plot.Left + (float)((ox[i] - xMin) / xSpan * plot.Width);
+        float py = plot.Bottom - (float)((oy[i] - yMin) / ySpan * plot.Height);
+        if (float.IsNaN(px) || float.IsInfinity(px) || float.IsNaN(py) || float.IsInfinity(py)) continue;
+        pts.Add(new PointF(px, py));
+    }
+    if (pts.Count < 2) return;
+    using (Pen pen = new Pen(color, thickness))
+    {
+        pen.LineJoin = LineJoin.Round;
+        pen.DashStyle = DashStyle.Dash;
+        GraphicsState state = g.Save();
+        g.SetClip(plot);
+        g.DrawLines(pen, pts.ToArray());
+        g.Restore(state);
+    }
+}
         private static void GetPlotBounds(int width, int height, float scale, out RectangleF topPlot, out RectangleF bottomPlot)
         {
             float left = 68f * scale;
@@ -321,8 +516,8 @@ namespace Xplore
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             if (!_hasData || _result == null || _x == null || _x.Length < 2)
             {
-                using (Font font = new Font("Segoe UI", 11f * scale))
-                using (SolidBrush brush = new SolidBrush(Color.FromArgb(140, 140, 140)))
+                using (Font font = new Font(Theme.UiFont.FontFamily, 10.5f * scale))
+                using (SolidBrush brush = new SolidBrush(Theme.MutedText))
                 using (StringFormat format = new StringFormat())
                 {
                     format.Alignment = StringAlignment.Center;
@@ -343,7 +538,14 @@ namespace Xplore
 
             double xMin = _viewMin;
             double xMax = _viewMax;
-            if (xMax <= xMin) return;
+            if (!IsValidView(xMin, xMax))
+            {
+                xMin = _fullMin;
+                xMax = _fullMax;
+                _viewMin = xMin;
+                _viewMax = xMax;
+            }
+            if (!IsValidView(xMin, xMax)) return;
             int first = LowerBound(_x, xMin);
             int last = UpperBound(_x, xMax) - 1;
             if (first > last)
@@ -364,6 +566,18 @@ namespace Xplore
                 UpdateRange(_result.Corrected[i], ref min2, ref max2);
                 if (smoothVisible) UpdateRange(_result.Smoothed[i], ref min2, ref max2);
             }
+            if (_showOverlay && _overlayX != null && _overlayY != null && _overlayX.Length == _overlayY.Length)
+            {
+                // The overlay shares the top panel with Original/Baseline: its
+                // visible values must contribute to the Y range or a reference
+                // pattern with another intensity scale can be clipped away.
+                for (int i = 0; i < _overlayX.Length; i++)
+                {
+                    double ox = _overlayX[i];
+                    if (ox < xMin || ox > xMax) continue;
+                    UpdateRange(_overlayY[i], ref min1, ref max1);
+                }
+            }
             if (min1 > max1) { min1 = 0; max1 = 1; }
             if (min2 > max2) { min2 = 0; max2 = 1; }
             PadRange(ref min1, ref max1);
@@ -372,7 +586,7 @@ namespace Xplore
             DrawPanelFrameAndTicks(g, topPlot, xMin, xMax, min1, max1, scale, false);
             DrawPanelFrameAndTicks(g, bottomPlot, xMin, xMax, min2, max2, scale, true);
 
-            using (Font titleFont = new Font("Segoe UI", 9.5f * scale, FontStyle.Bold))
+            using (Font titleFont = new Font(Theme.UiFont.FontFamily, 9.5f * scale, FontStyle.Bold))
             using (SolidBrush titleBrush = new SolidBrush(TextColor))
             {
                 g.DrawString(L.T("Original + Baseline"), titleFont, titleBrush, topPlot.Left, topPlot.Top - 19f * scale);
@@ -395,12 +609,17 @@ namespace Xplore
                 DrawSeries(g, bottomPlot, _result.Smoothed, SmoothedColor, 1.5f * scale, min2, max2, start, end);
             }
 
+            if (_showOverlay && _overlayX != null && _overlayY != null)
+            {
+                DrawOverlaySeries(g, topPlot, _overlayX, _overlayY, Theme.PlotOverlay, 1.6f * scale, min1, max1, xMin, xMax);
+            }
+
             DrawZeroLine(g, bottomPlot, min2, max2, scale);
 
             if (_hoverIndex >= 0 && _hoverIndex < _x.Length && _x[_hoverIndex] >= xMin && _x[_hoverIndex] <= xMax)
             {
                 float hx = topPlot.Left + (float)((_x[_hoverIndex] - xMin) / (xMax - xMin) * topPlot.Width);
-                using (Pen hoverPen = new Pen(Color.FromArgb(150, 80, 80, 80), 1f))
+                using (Pen hoverPen = new Pen(Color.FromArgb(150, Theme.BorderStrong), 1f))
                 {
                     hoverPen.DashStyle = DashStyle.Dash;
                     g.DrawLine(hoverPen, hx, topPlot.Top, hx, topPlot.Bottom);
@@ -411,15 +630,38 @@ namespace Xplore
             LegendEntry[] topEntries;
             if (_showBaseline)
             {
-                topEntries = new LegendEntry[]
+                if (_showOverlay)
                 {
-                    new LegendEntry(L.T("Original"), OriginalColor),
-                    new LegendEntry(L.T("Baseline"), BaselineColor)
-                };
+                    topEntries = new LegendEntry[]
+                    {
+                        new LegendEntry(L.T("Original"), OriginalColor),
+                        new LegendEntry(L.T("Baseline"), BaselineColor),
+                        new LegendEntry(_overlayLabel.Length > 0 ? _overlayLabel : L.T("Reference"), Theme.PlotOverlay)
+                    };
+                }
+                else
+                {
+                    topEntries = new LegendEntry[]
+                    {
+                        new LegendEntry(L.T("Original"), OriginalColor),
+                        new LegendEntry(L.T("Baseline"), BaselineColor)
+                    };
+                }
             }
             else
             {
-                topEntries = new LegendEntry[] { new LegendEntry(L.T("Original"), OriginalColor) };
+                if (_showOverlay)
+                {
+                    topEntries = new LegendEntry[]
+                    {
+                        new LegendEntry(L.T("Original"), OriginalColor),
+                        new LegendEntry(_overlayLabel.Length > 0 ? _overlayLabel : L.T("Reference"), Theme.PlotOverlay)
+                    };
+                }
+                else
+                {
+                    topEntries = new LegendEntry[] { new LegendEntry(L.T("Original"), OriginalColor) };
+                }
             }
             DrawLegend(g, topPlot, scale, topEntries);
             LegendEntry[] bottomEntries;
@@ -437,7 +679,7 @@ namespace Xplore
             }
             DrawLegend(g, bottomPlot, scale, bottomEntries);
 
-            using (Font axisFont = new Font("Segoe UI", 9f * scale))
+            using (Font axisFont = new Font(Theme.UiFont.FontFamily, 9f * scale))
             using (SolidBrush textBrush = new SolidBrush(TextColor))
             using (StringFormat center = new StringFormat())
             {
@@ -475,15 +717,42 @@ namespace Xplore
 
         private static void PadRange(ref double min, ref double max)
         {
+            if (double.IsNaN(min) || double.IsInfinity(min) ||
+                double.IsNaN(max) || double.IsInfinity(max))
+            {
+                min = 0.0;
+                max = 1.0;
+                return;
+            }
             double span = max - min;
+            if (double.IsNaN(span) || double.IsInfinity(span))
+            {
+                min = 0.0;
+                max = 1.0;
+                return;
+            }
             if (span <= 0.0)
             {
                 double pad = Math.Max(1.0, Math.Abs(min) * 0.1);
+                if (double.IsNaN(pad) || double.IsInfinity(pad) ||
+                    double.IsInfinity(min - pad) || double.IsInfinity(max + pad))
+                {
+                    min = 0.0;
+                    max = 1.0;
+                    return;
+                }
                 min -= pad;
                 max += pad;
                 return;
             }
             double padding = span * 0.06;
+            if (double.IsNaN(padding) || double.IsInfinity(padding) ||
+                double.IsInfinity(min - padding) || double.IsInfinity(max + padding))
+            {
+                min = 0.0;
+                max = 1.0;
+                return;
+            }
             min -= padding;
             max += padding;
         }
@@ -498,10 +767,11 @@ namespace Xplore
             float scale,
             bool showXLabels)
         {
+            if (!IsValidView(xMin, xMax) || !IsValidView(yMin, yMax)) return;
             using (Pen gridPen = new Pen(GridColor, 1f))
             using (Pen framePen = new Pen(AxisColor, 1f))
-            using (Font tickFont = new Font("Segoe UI", 8f * scale))
-            using (SolidBrush textBrush = new SolidBrush(Color.FromArgb(80, 80, 80)))
+            using (Font tickFont = new Font(Theme.UiFont.FontFamily, 8f * scale))
+            using (SolidBrush textBrush = new SolidBrush(Theme.MutedText))
             using (StringFormat far = new StringFormat())
             using (StringFormat center = new StringFormat())
             {
@@ -512,7 +782,8 @@ namespace Xplore
 
                 double xStep = NiceStep(xMax - xMin, 6);
                 double xFirst = Math.Ceiling(xMin / xStep) * xStep;
-                for (double tick = xFirst; tick <= xMax + xStep * 1e-6; tick += xStep)
+                double tick = xFirst;
+                for (int i = 0; i < 64 && tick <= xMax; i++)
                 {
                     float px = plot.Left + (float)((tick - xMin) / (xMax - xMin) * plot.Width);
                     g.DrawLine(gridPen, px, plot.Top, px, plot.Bottom);
@@ -521,26 +792,37 @@ namespace Xplore
                         g.DrawString(FormatTick(tick, xStep), tickFont, textBrush,
                             new RectangleF(px - 40f * scale, plot.Bottom + 4f * scale, 80f * scale, 18f * scale), center);
                     }
+                    double next = tick + xStep;
+                    if (!(next > tick) || double.IsInfinity(next) || double.IsNaN(next)) break;
+                    tick = next;
                 }
 
                 double yStep = NiceStep(yMax - yMin, 5);
                 double yFirst = Math.Ceiling(yMin / yStep) * yStep;
-                for (double tick = yFirst; tick <= yMax + yStep * 1e-6; tick += yStep)
+                tick = yFirst;
+                for (int i = 0; i < 64 && tick <= yMax; i++)
                 {
                     float py = plot.Bottom - (float)((tick - yMin) / (yMax - yMin) * plot.Height);
                     g.DrawLine(gridPen, plot.Left, py, plot.Right, py);
                     g.DrawString(FormatTick(tick, yStep), tickFont, textBrush,
                         new RectangleF(plot.Left - 64f * scale, py - 9f * scale, 58f * scale, 18f * scale), far);
+                    double next = tick + yStep;
+                    if (!(next > tick) || double.IsInfinity(next) || double.IsNaN(next)) break;
+                    tick = next;
                 }
 
                 g.DrawRectangle(framePen, plot.X, plot.Y, plot.Width, plot.Height);
                 if (showXLabels)
                 {
                     // Short tick marks on the bottom axis.
-                    for (double tick = xFirst; tick <= xMax + xStep * 1e-6; tick += xStep)
+                    tick = xFirst;
+                    for (int i = 0; i < 64 && tick <= xMax; i++)
                     {
                         float px = plot.Left + (float)((tick - xMin) / (xMax - xMin) * plot.Width);
                         g.DrawLine(framePen, px, plot.Bottom, px, plot.Bottom + 4f * scale);
+                        double next = tick + xStep;
+                        if (!(next > tick) || double.IsInfinity(next) || double.IsNaN(next)) break;
+                        tick = next;
                     }
                 }
             }
@@ -559,17 +841,12 @@ namespace Xplore
         {
             int count = end - start + 1;
             if (count <= 0) return;
-            PointF[] points = new PointF[count];
             double xSpan = _viewMax - _viewMin;
             double ySpan = yMax - yMin;
-            for (int k = 0; k < count; k++)
-            {
-                int i = start + k;
-                float px = plot.Left + (float)((_x[i] - _viewMin) / xSpan * plot.Width);
-                double value = values[i];
-                float py = plot.Bottom - (float)((value - yMin) / ySpan * plot.Height);
-                points[k] = new PointF(px, py);
-            }
+            if (xSpan <= 0.0 || ySpan <= 0.0 || double.IsInfinity(xSpan) || double.IsInfinity(ySpan) ||
+                double.IsNaN(xSpan) || double.IsNaN(ySpan)) return;
+            PointF[] points = PlotSeriesBuilder.Build(plot, _x, values, _viewMin, xSpan, yMin, ySpan, start, end);
+            if (points.Length == 0) return;
             using (Pen pen = new Pen(color, thickness))
             {
                 pen.LineJoin = LineJoin.Round;
@@ -592,9 +869,10 @@ namespace Xplore
 
         private void DrawZeroLine(Graphics g, RectangleF plot, double yMin, double yMax, float scale)
         {
-            if (yMin > 0.0 || yMax < 0.0) return;
-            float py = plot.Bottom - (float)((0.0 - yMin) / (yMax - yMin) * plot.Height);
-            using (Pen pen = new Pen(Color.FromArgb(170, 90, 90, 90), 1f * scale))
+            double span = yMax - yMin;
+            if (yMin > 0.0 || yMax < 0.0 || span <= 0.0 || double.IsInfinity(span) || double.IsNaN(span)) return;
+            float py = plot.Bottom - (float)((0.0 - yMin) / span * plot.Height);
+            using (Pen pen = new Pen(Color.FromArgb(210, Theme.BorderStrong), 1f * scale))
             {
                 pen.DashStyle = DashStyle.Dash;
                 GraphicsState state = g.Save();
@@ -613,7 +891,7 @@ namespace Xplore
             }
             if (valid == 0) return;
 
-            using (Font font = new Font("Segoe UI", 8f * scale))
+            using (Font font = new Font(Theme.UiFont.FontFamily, 8.25f * scale))
             {
                 float lineLength = 20f * scale;
                 float textGap = 5f * scale;
@@ -630,8 +908,8 @@ namespace Xplore
                 float boxHeight = padding * 2f + rowHeight * valid;
                 RectangleF box = new RectangleF(plot.Right - boxWidth - 8f * scale, plot.Top + 8f * scale, boxWidth, boxHeight);
 
-                using (SolidBrush background = new SolidBrush(Color.FromArgb(225, 255, 255, 255)))
-                using (Pen border = new Pen(Color.FromArgb(190, 190, 190), 1f * scale))
+                using (SolidBrush background = new SolidBrush(Color.FromArgb(240, Theme.Surface)))
+                using (Pen border = new Pen(Theme.Border, 1f * scale))
                 using (SolidBrush textBrush = new SolidBrush(TextColor))
                 {
                     g.FillRectangle(background, box);
@@ -659,14 +937,19 @@ namespace Xplore
         {
             if (range <= 0.0 || double.IsNaN(range) || double.IsInfinity(range)) return 1.0;
             double raw = range / Math.Max(1, targetTicks);
+            if (raw <= 0.0 || double.IsNaN(raw) || double.IsInfinity(raw)) return 1.0;
             double exponent = Math.Floor(Math.Log10(raw));
-            double fraction = raw / Math.Pow(10.0, exponent);
+            double power = Math.Pow(10.0, exponent);
+            if (power <= 0.0 || double.IsInfinity(power) || double.IsNaN(power)) return 1.0;
+            double fraction = raw / power;
+            if (double.IsNaN(fraction) || double.IsInfinity(fraction)) return 1.0;
             double nice;
             if (fraction <= 1.0) nice = 1.0;
             else if (fraction <= 2.0) nice = 2.0;
             else if (fraction <= 5.0) nice = 5.0;
             else nice = 10.0;
-            return nice * Math.Pow(10.0, exponent);
+            double step = nice * power;
+            return step > 0.0 && !double.IsInfinity(step) && !double.IsNaN(step) ? step : 1.0;
         }
 
         private static string FormatTick(double value, double step)
@@ -733,6 +1016,84 @@ namespace Xplore
             double before = Math.Abs(values[index - 1] - target);
             double after = Math.Abs(values[index] - target);
             return before <= after ? index - 1 : index;
+        }
+    }
+
+    internal static class PlotSeriesBuilder
+    {
+        // Builds screen-space points for one series. Dense scans are reduced to
+        // per-pixel-column buckets (first/min/max/last point of each column) so
+        // peaks stay visible while paint allocations and draw calls stay small.
+        public static PointF[] Build(RectangleF plot, double[] xValues, double[] values,
+            double viewMin, double xSpan, double yMin, double ySpan, int start, int end)
+        {
+            int count = end - start + 1;
+            if (count <= 0) return new PointF[0];
+            int maxRaw = Math.Max(64, (int)Math.Ceiling(plot.Width) * 2);
+            if (count <= maxRaw)
+            {
+                PointF[] raw = new PointF[count];
+                for (int k = 0; k < count; k++)
+                {
+                    int i = start + k;
+                    float px = (float)(plot.Left + (xValues[i] - viewMin) / xSpan * plot.Width);
+                    float py = (float)(plot.Bottom - (values[i] - yMin) / ySpan * plot.Height);
+                    if (float.IsNaN(px) || float.IsInfinity(px) || float.IsNaN(py) || float.IsInfinity(py)) return new PointF[0];
+                    raw[k] = new PointF(px, py);
+                }
+                return raw;
+            }
+            List<PointF> points = new List<PointF>(maxRaw * 2 + 4);
+            int currentColumn = int.MinValue;
+            int bucketStart = start;
+            int bucketEnd = start;
+            int minIndex = start;
+            int maxIndex = start;
+            for (int i = start; i <= end; i++)
+            {
+                int column = (int)Math.Floor((xValues[i] - viewMin) / xSpan * plot.Width);
+                if (currentColumn == int.MinValue)
+                {
+                    currentColumn = column;
+                    bucketStart = bucketEnd = minIndex = maxIndex = i;
+                }
+                else if (column != currentColumn)
+                {
+                    AddBucket(points, plot, xValues, values, bucketStart, bucketEnd, minIndex, maxIndex, viewMin, xSpan, yMin, ySpan);
+                    currentColumn = column;
+                    bucketStart = bucketEnd = minIndex = maxIndex = i;
+                }
+                else
+                {
+                    bucketEnd = i;
+                    if (values[i] < values[minIndex]) minIndex = i;
+                    if (values[i] > values[maxIndex]) maxIndex = i;
+                }
+            }
+            if (currentColumn != int.MinValue)
+            {
+                AddBucket(points, plot, xValues, values, bucketStart, bucketEnd, minIndex, maxIndex, viewMin, xSpan, yMin, ySpan);
+            }
+            return points.ToArray();
+        }
+
+        private static void AddBucket(List<PointF> points, RectangleF plot, double[] xValues, double[] values,
+            int bucketStart, int bucketEnd, int minIndex, int maxIndex,
+            double viewMin, double xSpan, double yMin, double ySpan)
+        {
+            int[] indices = new int[] { bucketStart, minIndex, maxIndex, bucketEnd };
+            Array.Sort(indices);
+            int previous = -1;
+            for (int k = 0; k < indices.Length; k++)
+            {
+                int i = indices[k];
+                if (i == previous) continue;
+                previous = i;
+                float px = (float)(plot.Left + (xValues[i] - viewMin) / xSpan * plot.Width);
+                float py = (float)(plot.Bottom - (values[i] - yMin) / ySpan * plot.Height);
+                if (float.IsNaN(px) || float.IsInfinity(px) || float.IsNaN(py) || float.IsInfinity(py)) continue;
+                points.Add(new PointF(px, py));
+            }
         }
     }
 }

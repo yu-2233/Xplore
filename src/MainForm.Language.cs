@@ -6,6 +6,7 @@ namespace Xplore
     {
         private void SetLanguage(bool chinese)
         {
+            InvalidateXrdRequests();
             L.SetLanguage(chinese, true);
             if (_langZhItem != null) _langZhItem.Checked = chinese;
             if (_langEnItem != null) _langEnItem.Checked = !chinese;
@@ -15,25 +16,27 @@ namespace Xplore
         private void ApplyLanguage()
         {
             L.ApplyTo(this);
+            Theme.UppercaseSectionHeaders(this);
+            _xrdHoverText = "";
             if (_scanCombo != null && _xrdScans.Count > 0)
             {
                 PopulateScanCombo();
             }
-            if (_xrdInfoLabel != null)
+            if (_xrdInfoLabel != null && !IsDisposed)
             {
-                if (_currentXrdScan != null && _xrdResult != null)
+                if (HasCurrentXrdResult())
                 {
                     UpdateXrdInfo(_xrdResult);
                 }
                 else if (_currentXrdScan == null)
                 {
-                    _xrdInfoLabel.ForeColor = SystemColors.ControlText;
+                    _xrdInfoLabel.ForeColor = Theme.Text;
                     _xrdInfoLabel.Text = L.T("No XRD data loaded.");
                 }
                 else
                 {
                     // Re-run to regenerate a validation error in the new language.
-                    ProcessCurrentXrd(false);
+                    var ignore = ProcessCurrentXrd(false);
                 }
             }
             if (_curvePlot != null)

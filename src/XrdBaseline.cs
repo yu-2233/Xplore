@@ -30,6 +30,7 @@ namespace Xplore
 
     internal sealed class WhittakerSystem
     {
+        private const double Eps = 2.220446049250313e-16;
         private readonly int _n;
         private readonly int _d;
         private readonly int _stride;
@@ -75,15 +76,79 @@ namespace Xplore
             }
         }
 
+        private static bool IsFinite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
         public double[] Solve(double[] y, double[] weights)
         {
             int n = _n;
             int d = _d;
             int stride = _stride;
+            int positiveWeights = 0;
+            double magnitude = 0.0;
+            for (int i = 0; i < n; i++)
+            {
+                if (weights[i] > 0.0) positiveWeights++;
+                magnitude = Math.Max(magnitude, Math.Abs(y[i]));
+            }
+            if (positiveWeights < d + 1)
+            {
+                throw new InvalidOperationException(L.T(
+                    "Whittaker system is rank deficient: fewer positive weights than difference order plus one."));
+            }
+
+            bool constant = true;
+            for (int i = 1; i < n; i++)
+            {
+                if (y[i] != y[0]) { constant = false; break; }
+            }
+            if (constant) return (double[])y.Clone();
+
+            // Polynomials of degree < d (i.e. whose d-th differences vanish) are the
+            // exact null modes of the penalty. Detect them before factorization,
+            // where a very large Lambda would otherwise amplify round-off in those
+            // nearly singular directions. A degree-d polynomial has non-zero d-th
+            // differences and must not take this shortcut.
+            double[] differences = (double[])y.Clone();
+            double polynomialTolerance = 64.0 * Eps * Math.Max(1.0, magnitude);
+            for (int degree = 1; degree <= d; degree++)
+            {
+                for (int i = n - 1; i >= degree; i--) differences[i] -= differences[i - 1];
+                double largestDifference = 0.0;
+                for (int i = degree; i < n; i++) largestDifference = Math.Max(largestDifference, Math.Abs(differences[i]));
+                if (largestDifference <= polynomialTolerance) return (double[])y.Clone();
+            }
+
             double[] a = (double[])_penalty.Clone();
             for (int i = 0; i < n; i++)
             {
                 a[i * stride] += weights[i];
+            }
+
+            // Diagonal equilibration keeps the banded Cholesky stable even when
+            // Lambda makes the penalty much larger than the weights. Solving
+            // D A D x = D W y and setting z = D x preserves polynomial null modes.
+            double[] diagonalScale = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                double diagonal = a[i * stride];
+                if (!IsFinite(diagonal) || diagonal <= 0.0)
+                {
+                    throw new InvalidOperationException(L.T(
+                        "Whittaker system has a non-positive or non-finite diagonal. Check Lambda and weights."));
+                }
+                diagonalScale[i] = 1.0 / Math.Sqrt(diagonal);
+            }
+            for (int i = 0; i < n; i++)
+            {
+                int baseI = i * stride;
+                a[baseI] = 1.0;
+                for (int band = 1; band <= d && i - band >= 0; band++)
+                {
+                    a[baseI + band] *= diagonalScale[i] * diagonalScale[i - band];
+                }
             }
 
             // In-place banded Cholesky: lower band stored as a[i * stride + (i - j)].
@@ -101,7 +166,17 @@ namespace Xplore
                     }
                     if (i == j)
                     {
-                        if (sum <= 0.0) sum = 1e-18;
+                        // The equilibrated matrix has unit diagonal. At extreme
+                        // Lambda a pivot can round to zero (or slightly negative)
+                        // in a polynomial null direction; use an explicit scaled
+                        // regularization floor rather than a silent fixed 1e-18.
+                        double pivotTolerance = Eps * Math.Max(1, n);
+                        if (!IsFinite(sum))
+                        {
+                            throw new InvalidOperationException(L.T(
+                                "Whittaker Cholesky decomposition encountered a non-finite pivot. Check Lambda and weights."));
+                        }
+                        if (sum < pivotTolerance) sum = pivotTolerance;
                         a[baseI] = Math.Sqrt(sum);
                     }
                     else
@@ -114,7 +189,7 @@ namespace Xplore
             double[] u = new double[n];
             for (int i = 0; i < n; i++)
             {
-                double sum = weights[i] * y[i];
+                double sum = diagonalScale[i] * weights[i] * y[i];
                 int baseI = i * stride;
                 int startJ = Math.Max(0, i - d);
                 for (int j = startJ; j < i; j++)
@@ -124,17 +199,19 @@ namespace Xplore
                 u[i] = sum / a[baseI];
             }
 
-            double[] z = new double[n];
+            double[] scaled = new double[n];
             for (int i = n - 1; i >= 0; i--)
             {
                 double sum = u[i];
                 int endJ = Math.Min(n - 1, i + d);
                 for (int j = i + 1; j <= endJ; j++)
                 {
-                    sum -= a[j * stride + (j - i)] * z[j];
+                    sum -= a[j * stride + (j - i)] * scaled[j];
                 }
-                z[i] = sum / a[i * stride];
+                scaled[i] = sum / a[i * stride];
             }
+            double[] z = new double[n];
+            for (int i = 0; i < n; i++) z[i] = diagonalScale[i] * scaled[i];
             return z;
         }
     }
@@ -142,6 +219,10 @@ namespace Xplore
     public static class XrdBaseline
     {
         private const double Eps = 2.220446049250313e-16;
+        private const double MaxInputMagnitude = 1e100;
+        public const int MaxPolynomialOrder = 10;
+        public const int MaxIterationCount = 10000;
+        public const int MaxSmoothWindow = 1001;
 
         public static readonly string[] Methods =
         {
@@ -150,12 +231,45 @@ namespace Xplore
 
         public static BaselineResult Process(double[] y, BaselineOptions options)
         {
-            if (y == null || y.Length < 3)
+            if (options == null)
+            {
+                throw new ArgumentNullException("options", L.T("Baseline options must not be null."));
+            }
+            if (y == null)
+            {
+                throw new ArgumentNullException("y", L.T("Input intensities must not be null."));
+            }
+            if (y.Length < 3)
             {
                 throw new ArgumentException(L.T("At least three data points are required."));
             }
+            for (int i = 0; i < y.Length; i++)
+            {
+                if (!IsFinite(y[i]) || Math.Abs(y[i]) > MaxInputMagnitude)
+                {
+                    throw new ArgumentException(L.F("Intensity at index {0} must be finite and within the supported range.", i));
+                }
+            }
+            ValidateOptions(options);
+
             string method = string.IsNullOrEmpty(options.Method) ? "ARPLS" : options.Method.Trim();
             bool noBaseline = method.Equals("None", StringComparison.OrdinalIgnoreCase);
+            bool isWhittaker = method.Equals("ARPLS", StringComparison.OrdinalIgnoreCase)
+                || method.Equals("AirPLS", StringComparison.OrdinalIgnoreCase)
+                || method.Equals("AsLS", StringComparison.OrdinalIgnoreCase);
+            bool isPolynomial = method.Equals("iModPoly", StringComparison.OrdinalIgnoreCase)
+                || method.Equals("ModPoly", StringComparison.OrdinalIgnoreCase)
+                || method.Equals("Polynomial", StringComparison.OrdinalIgnoreCase);
+            if (isWhittaker && y.Length <= options.DiffOrder)
+            {
+                throw new ArgumentException(L.F(
+                    "Too few data points ({0}) for difference order {1}.", y.Length, options.DiffOrder));
+            }
+            if (isPolynomial && y.Length <= options.PolyOrder)
+            {
+                throw new ArgumentException(L.F(
+                    "Not enough data points ({0}) for polynomial order {1}.", y.Length, options.PolyOrder));
+            }
 
             double[] baseline;
             if (noBaseline)
@@ -164,38 +278,33 @@ namespace Xplore
             }
             else if (method.Equals("ARPLS", StringComparison.OrdinalIgnoreCase))
             {
-                ValidateWhittaker(options);
                 baseline = ComputeArpls(y, options);
             }
             else if (method.Equals("AirPLS", StringComparison.OrdinalIgnoreCase))
             {
-                ValidateWhittaker(options);
                 baseline = ComputeAirpls(y, options);
             }
             else if (method.Equals("AsLS", StringComparison.OrdinalIgnoreCase))
             {
-                ValidateWhittaker(options);
                 baseline = ComputeAsls(y, options);
             }
             else if (method.Equals("iModPoly", StringComparison.OrdinalIgnoreCase))
             {
-                ValidatePolynomial(options);
                 baseline = ComputeImodpoly(y, options);
             }
             else if (method.Equals("ModPoly", StringComparison.OrdinalIgnoreCase))
             {
-                ValidatePolynomial(options);
                 baseline = ComputeModpoly(y, options);
             }
             else if (method.Equals("Polynomial", StringComparison.OrdinalIgnoreCase))
             {
-                ValidatePolynomial(options);
                 baseline = ComputePoly(y, options);
             }
             else
             {
                 throw new ArgumentException(L.F("Unknown baseline method: {0}", method));
             }
+            EnsureFinite(baseline, "Baseline calculation produced non-finite values. Check the input range and options.");
 
             double[] corrected = new double[y.Length];
             if (noBaseline)
@@ -211,22 +320,16 @@ namespace Xplore
                     corrected[i] = y[i] - baseline[i];
                 }
             }
+            EnsureFinite(corrected, "Baseline correction produced non-finite values. Check the input range and options.");
 
             double[] smoothed;
             bool smoothingApplied = false;
             int smoothWindowUsed = 0;
+            int smoothOrderUsed = 0;
             if (options.Smooth)
             {
                 int window = options.SmoothWindow;
                 int order = options.SmoothOrder;
-                if (window < 5 || window % 2 == 0)
-                {
-                    throw new ArgumentException(L.T("Smooth window must be an odd integer >= 5."));
-                }
-                if (order < 1 || order >= window)
-                {
-                    throw new ArgumentException(L.T("Smooth polynomial order must be >= 1 and smaller than the window."));
-                }
                 if (window > y.Length)
                 {
                     int maxWindow = y.Length % 2 == 0 ? y.Length - 1 : y.Length;
@@ -237,6 +340,7 @@ namespace Xplore
                     smoothed = SavitzkyGolay(corrected, window, order);
                     smoothingApplied = true;
                     smoothWindowUsed = window;
+                    smoothOrderUsed = order;
                 }
                 else
                 {
@@ -247,6 +351,7 @@ namespace Xplore
             {
                 smoothed = (double[])corrected.Clone();
             }
+            EnsureFinite(smoothed, "Smoothing produced non-finite values. Check the input range and options.");
 
             BaselineResult result = new BaselineResult();
             result.Original = (double[])y.Clone();
@@ -256,29 +361,57 @@ namespace Xplore
             result.Method = method;
             result.SmoothingApplied = smoothingApplied;
             result.SmoothWindowUsed = smoothWindowUsed;
-            result.SmoothOrderUsed = options.SmoothOrder;
+            result.SmoothOrderUsed = smoothOrderUsed;
             return result;
         }
 
-        private static void ValidateWhittaker(BaselineOptions options)
+        private static bool IsFinite(double value)
         {
-            if (options.MaxIter < 1) throw new ArgumentException(L.T("Max iterations must be >= 1."));
-            if (options.Tol <= 0) throw new ArgumentException(L.T("Tolerance must be > 0."));
-            if (options.Lambda <= 0 || double.IsNaN(options.Lambda) || double.IsInfinity(options.Lambda))
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        private static void EnsureFinite(double[] values, string message)
+        {
+            for (int i = 0; i < values.Length; i++)
             {
-                throw new ArgumentException(L.T("Lambda must be a positive number."));
+                if (!IsFinite(values[i]))
+                {
+                    throw new InvalidOperationException(L.T(message));
+                }
+            }
+        }
+
+        private static void ValidateOptions(BaselineOptions options)
+        {
+            if (options.MaxIter < 1 || options.MaxIter > MaxIterationCount)
+            {
+                throw new ArgumentException(L.F("Max iterations must be between 1 and {0}.", MaxIterationCount));
+            }
+            if (!IsFinite(options.Tol) || options.Tol <= 0.0 || options.Tol > 1.0)
+            {
+                throw new ArgumentException(L.T("Tolerance must be finite, > 0 and <= 1."));
+            }
+            if (!IsFinite(options.Lambda) || options.Lambda <= 0.0 || options.Lambda > MaxInputMagnitude)
+            {
+                throw new ArgumentException(L.F("Lambda must be finite, > 0 and <= {0}.", MaxInputMagnitude));
             }
             if (options.DiffOrder < 1 || options.DiffOrder > 3)
             {
                 throw new ArgumentException(L.T("Difference order must be 1, 2 or 3."));
             }
-        }
-
-        private static void ValidatePolynomial(BaselineOptions options)
-        {
-            if (options.MaxIter < 1) throw new ArgumentException(L.T("Max iterations must be >= 1."));
-            if (options.Tol <= 0) throw new ArgumentException(L.T("Tolerance must be > 0."));
-            if (options.PolyOrder < 0) throw new ArgumentException(L.T("Polynomial order must be >= 0."));
+            if (options.PolyOrder < 0 || options.PolyOrder > MaxPolynomialOrder)
+            {
+                throw new ArgumentException(L.F("Polynomial order must be between 0 and {0}.", MaxPolynomialOrder));
+            }
+            if (options.SmoothWindow < 5 || options.SmoothWindow % 2 == 0 || options.SmoothWindow > MaxSmoothWindow)
+            {
+                throw new ArgumentException(L.F("Smooth window must be an odd integer between 5 and {0}.", MaxSmoothWindow));
+            }
+            if (options.SmoothOrder < 1 || options.SmoothOrder > MaxPolynomialOrder || options.SmoothOrder >= options.SmoothWindow)
+            {
+                throw new ArgumentException(L.F(
+                    "Smooth polynomial order must be between 1 and {0}, and smaller than the window.", MaxPolynomialOrder));
+            }
         }
 
         // ------------------------------------------------------------------
@@ -410,6 +543,15 @@ namespace Xplore
 
             for (int iteration = 1; iteration <= options.MaxIter + 1; iteration++)
             {
+                int positiveWeights = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if (weights[i] > 0.0) positiveWeights++;
+                }
+                // D^T W D is rank deficient for difference order d when fewer
+                // than d + 1 weights are positive. Keep the last valid baseline
+                // instead of passing a singular system to the solver.
+                if (baseline != null && positiveWeights < options.DiffOrder + 1) return baseline;
                 baseline = system.Solve(y, weights);
                 double[] residual = new double[n];
                 double negL1 = 0.0;
@@ -463,94 +605,233 @@ namespace Xplore
             return t;
         }
 
-        private static double[] SolveLinearSystem(double[,] matrix, double[] rhs)
+        private sealed class QrDecomposition
         {
-            int n = rhs.Length;
-            double[,] a = (double[,])matrix.Clone();
-            double[] b = (double[])rhs.Clone();
-            for (int col = 0; col < n; col++)
+            private readonly double[,] _r;
+            private readonly int _rows;
+            private readonly int _columns;
+            private readonly int[] _permutation;
+
+            internal QrDecomposition(double[,] design)
             {
-                int pivot = col;
-                double maxAbs = Math.Abs(a[col, col]);
-                for (int row = col + 1; row < n; row++)
+                _rows = design.GetLength(0);
+                _columns = design.GetLength(1);
+                if (_columns == 0 || _columns > _rows)
                 {
-                    double candidate = Math.Abs(a[row, col]);
-                    if (candidate > maxAbs)
-                    {
-                        maxAbs = candidate;
-                        pivot = row;
-                    }
+                    throw new InvalidOperationException(L.T("Least-squares system has invalid dimensions."));
                 }
-                if (maxAbs < 1e-18)
+                _r = (double[,])design.Clone();
+                _permutation = new int[_columns];
+                for (int i = 0; i < _columns; i++) _permutation[i] = i;
+
+                double largestNorm = 0.0;
+                for (int col = 0; col < _columns; col++)
                 {
-                    throw new InvalidOperationException(L.T("Polynomial fit is singular."));
+                    double norm = ColumnNorm(col, 0);
+                    if (norm > largestNorm) largestNorm = norm;
                 }
-                if (pivot != col)
+                double rankTolerance = Math.Max(1.0, largestNorm) * Math.Max(_rows, _columns) * 1e-14;
+
+                for (int k = 0; k < _columns; k++)
                 {
-                    for (int k = col; k < n; k++)
+                    int pivot = k;
+                    double pivotNorm = ColumnNorm(k, k);
+                    for (int col = k + 1; col < _columns; col++)
                     {
-                        double tmp = a[col, k];
-                        a[col, k] = a[pivot, k];
-                        a[pivot, k] = tmp;
+                        double norm = ColumnNorm(col, k);
+                        if (norm > pivotNorm)
+                        {
+                            pivotNorm = norm;
+                            pivot = col;
+                        }
                     }
-                    double tmpB = b[col];
-                    b[col] = b[pivot];
-                    b[pivot] = tmpB;
-                }
-                double diag = a[col, col];
-                for (int row = col + 1; row < n; row++)
-                {
-                    double factor = a[row, col] / diag;
-                    if (factor == 0.0) continue;
-                    for (int k = col; k < n; k++)
+                    if (!IsFinite(pivotNorm) || pivotNorm <= rankTolerance)
                     {
-                        a[row, k] -= factor * a[col, k];
+                        throw new InvalidOperationException(L.T(
+                            "Least-squares design matrix is rank deficient. Try a lower polynomial order."));
                     }
-                    b[row] -= factor * b[col];
+                    if (pivot != k)
+                    {
+                        SwapColumns(k, pivot);
+                        int p = _permutation[k];
+                        _permutation[k] = _permutation[pivot];
+                        _permutation[pivot] = p;
+                    }
+
+                    double normK = ColumnNorm(k, k);
+                    double alpha = _r[k, k] >= 0.0 ? -normK : normK;
+                    double v0 = _r[k, k] - alpha;
+                    // The stored reflector is [1, v/v0], so its first
+                    // component is one in all subsequent transformations.
+                    _r[k, k] = alpha;
+                    for (int row = k + 1; row < _rows; row++) _r[row, k] /= v0;
+
+                    double normV2 = 1.0;
+                    for (int row = k + 1; row < _rows; row++) normV2 += _r[row, k] * _r[row, k];
+                    for (int col = k + 1; col < _columns; col++)
+                    {
+                        double dot = _r[k, col];
+                        for (int row = k + 1; row < _rows; row++) dot += _r[row, k] * _r[row, col];
+                        double factor = 2.0 * dot / normV2;
+                        _r[k, col] -= factor;
+                        for (int row = k + 1; row < _rows; row++) _r[row, col] -= factor * _r[row, k];
+                    }
                 }
             }
-            double[] result = new double[n];
-            for (int row = n - 1; row >= 0; row--)
+
+            private double ColumnNorm(int col, int firstRow)
             {
-                double sum = b[row];
-                for (int k = row + 1; k < n; k++)
-                {
-                    sum -= a[row, k] * result[k];
-                }
-                result[row] = sum / a[row, row];
+                double sum = 0.0;
+                for (int row = firstRow; row < _rows; row++) sum += _r[row, col] * _r[row, col];
+                return Math.Sqrt(sum);
             }
-            return result;
+
+            private void SwapColumns(int first, int second)
+            {
+                if (first == second) return;
+                for (int row = 0; row < _rows; row++)
+                {
+                    double tmp = _r[row, first];
+                    _r[row, first] = _r[row, second];
+                    _r[row, second] = tmp;
+                }
+            }
+
+            private void CheckRhs(double[] rhs)
+            {
+                if (rhs == null || rhs.Length != _rows)
+                {
+                    throw new ArgumentException(L.T("Least-squares right-hand side has the wrong length."));
+                }
+            }
+
+            private double[] ApplyQT(double[] rhs)
+            {
+                CheckRhs(rhs);
+                double[] b = (double[])rhs.Clone();
+                for (int k = 0; k < _columns; k++)
+                {
+                    double dot = b[k];
+                    for (int row = k + 1; row < _rows; row++) dot += _r[row, k] * b[row];
+                    double factor = 2.0 * dot / (1.0 + ReflectorSquareNorm(k));
+                    b[k] -= factor;
+                    for (int row = k + 1; row < _rows; row++) b[row] -= factor * _r[row, k];
+                }
+                return b;
+            }
+
+            private double ReflectorSquareNorm(int k)
+            {
+                double sum = 0.0;
+                for (int row = k + 1; row < _rows; row++) sum += _r[row, k] * _r[row, k];
+                return sum;
+            }
+
+            internal double[] ApplyQ(double[] rhs)
+            {
+                if (rhs == null || rhs.Length != _columns)
+                {
+                    throw new ArgumentException(L.T("Q-transform right-hand side has the wrong length."));
+                }
+                double[] b = new double[_rows];
+                for (int i = 0; i < _columns; i++) b[i] = rhs[i];
+                for (int k = _columns - 1; k >= 0; k--)
+                {
+                    double dot = b[k];
+                    for (int row = k + 1; row < _rows; row++) dot += _r[row, k] * b[row];
+                    double factor = 2.0 * dot / (1.0 + ReflectorSquareNorm(k));
+                    b[k] -= factor;
+                    for (int row = k + 1; row < _rows; row++) b[row] -= factor * _r[row, k];
+                }
+                return b;
+            }
+
+            internal double[] SolveTranspose(double[] rhs)
+            {
+                if (rhs == null || rhs.Length != _columns)
+                {
+                    throw new ArgumentException(L.T("Transposed least-squares right-hand side has the wrong length."));
+                }
+                double[] permuted = new double[_columns];
+                for (int i = 0; i < _columns; i++) permuted[i] = rhs[_permutation[i]];
+                double[] u = new double[_columns];
+                // R is upper triangular, so R^T is lower triangular. Entries
+                // below the diagonal in _r store Householder reflectors and
+                // must not be treated as mathematical zeroes of R.
+                for (int row = 0; row < _columns; row++)
+                {
+                    double sum = permuted[row];
+                    for (int col = 0; col < row; col++) sum -= _r[col, row] * u[col];
+                    u[row] = sum / _r[row, row];
+                }
+                return u;
+            }
+
+            internal double[] SolveUpper(double[] rhs)
+            {
+                CheckRhs(rhs);
+                double[] solution = new double[_columns];
+                for (int row = _columns - 1; row >= 0; row--)
+                {
+                    double sum = rhs[row];
+                    for (int col = row + 1; col < _columns; col++) sum -= _r[row, col] * solution[col];
+                    solution[row] = sum / _r[row, row];
+                }
+                return solution;
+            }
+
+            internal double[] Solve(double[] rhs)
+            {
+                double[] transformed = ApplyQT(rhs);
+                double[] permuted = SolveUpper(transformed);
+                double[] result = new double[_columns];
+                for (int i = 0; i < _columns; i++) result[_permutation[i]] = permuted[i];
+                return result;
+            }
+        }
+
+        private static double[] ChebyshevBasis(double x, int terms)
+        {
+            double[] values = new double[terms];
+            values[0] = 1.0;
+            if (terms > 1) values[1] = x;
+            for (int p = 2; p < terms; p++) values[p] = 2.0 * x * values[p - 1] - values[p - 2];
+            return values;
         }
 
         private static double[] FitPolynomial(double[] t, double[] values, bool[] mask, int order)
         {
-            int terms = order + 1;
-            double[,] normal = new double[terms, terms];
-            double[] rhs = new double[terms];
             int included = 0;
-            for (int i = 0; i < t.Length; i++)
+            if (mask == null)
             {
-                if (mask != null && !mask[i]) continue;
-                double x = t[i];
-                double[] powers = new double[terms * 2 - 1];
-                powers[0] = 1.0;
-                for (int p = 1; p < powers.Length; p++) powers[p] = powers[p - 1] * x;
-                for (int p = 0; p < terms; p++)
-                {
-                    rhs[p] += powers[p] * values[i];
-                    for (int q = 0; q < terms; q++)
-                    {
-                        normal[p, q] += powers[p + q];
-                    }
-                }
-                included++;
+                included = t.Length;
+            }
+            else
+            {
+                for (int i = 0; i < mask.Length; i++) if (mask[i]) included++;
             }
             if (included <= order)
             {
                 throw new InvalidOperationException(L.F(
                     "Not enough points for a polynomial of order {0}. Try a lower polynomial order.", order));
             }
-            return SolveLinearSystem(normal, rhs);
+
+            int terms = order + 1;
+            double[,] design = new double[included, terms];
+            double[] rhs = new double[included];
+            int row = 0;
+            for (int i = 0; i < t.Length; i++)
+            {
+                if (mask != null && !mask[i]) continue;
+                double[] basis = ChebyshevBasis(t[i], terms);
+                for (int p = 0; p < terms; p++) design[row, p] = basis[p];
+                rhs[row] = values[i];
+                row++;
+            }
+            QrDecomposition qr = new QrDecomposition(design);
+            double[] coefficients = qr.Solve(rhs);
+            EnsureFinite(coefficients, "Polynomial fit produced non-finite coefficients.");
+            return coefficients;
         }
 
         private static double[] EvaluatePolynomial(double[] t, double[] coefficients)
@@ -558,12 +839,16 @@ namespace Xplore
             double[] result = new double[t.Length];
             for (int i = 0; i < t.Length; i++)
             {
-                double value = 0.0;
-                for (int p = coefficients.Length - 1; p >= 0; p--)
+                // Clenshaw evaluation of the Chebyshev basis used by FitPolynomial.
+                double b1 = 0.0;
+                double b2 = 0.0;
+                for (int p = coefficients.Length - 1; p >= 1; p--)
                 {
-                    value = value * t[i] + coefficients[p];
+                    double b0 = 2.0 * t[i] * b1 - b2 + coefficients[p];
+                    b2 = b1;
+                    b1 = b0;
                 }
-                result[i] = value;
+                result[i] = t[i] * b1 - b2 + coefficients[0];
             }
             return result;
         }
@@ -624,12 +909,20 @@ namespace Xplore
             double[] work = (double[])y.Clone();
             double[] baseline = EvaluatePolynomial(t, FitPolynomial(t, work, null, options.PolyOrder));
             double deviation = PopulationStd(Differences(work, baseline));
+            double signalScale = 1.0;
+            for (int i = 0; i < n; i++) signalScale = Math.Max(signalScale, Math.Abs(work[i]));
+            // A constant (or numerically constant) signal has no positive residual
+            // population. Round-off must not exclude every point from the fit.
+            if (deviation <= signalScale * 1e-12) return baseline;
 
             bool[] mask = new bool[n];
+            int maskCount = 0;
             for (int i = 0; i < n; i++)
             {
                 mask[i] = !(baseline[i] + deviation < work[i]);
+                if (mask[i]) maskCount++;
             }
+            if (maskCount <= options.PolyOrder) return baseline;
 
             for (int iteration = 0; iteration < options.MaxIter; iteration++)
             {
@@ -652,48 +945,28 @@ namespace Xplore
         // Savitzky-Golay smoothing
         // ------------------------------------------------------------------
 
-        private static double[] SavGolCoefficients(int window, int polyOrder, double evaluationPosition, int half)
+        private static QrDecomposition SavGolDesign(int window, int polyOrder, int half)
         {
             int terms = polyOrder + 1;
-            double[,] normal = new double[terms, terms];
-            double[] evalVector = new double[terms];
-            double[] points = new double[window];
-            for (int j = 0; j < window; j++) points[j] = j - half;
-
+            double[,] design = new double[window, terms];
+            double scale = Math.Max(1.0, half);
             for (int j = 0; j < window; j++)
             {
-                double x = points[j];
-                double[] powers = new double[terms * 2 - 1];
-                powers[0] = 1.0;
-                for (int p = 1; p < powers.Length; p++) powers[p] = powers[p - 1] * x;
-                for (int p = 0; p < terms; p++)
-                {
-                    for (int q = 0; q < terms; q++)
-                    {
-                        normal[p, q] += powers[p + q];
-                    }
-                }
+                double x = (j - half) / scale;
+                double[] basis = ChebyshevBasis(x, terms);
+                for (int p = 0; p < terms; p++) design[j, p] = basis[p];
             }
-            double[] evalPowers = new double[terms];
-            evalPowers[0] = 1.0;
-            for (int p = 1; p < terms; p++) evalPowers[p] = evalPowers[p - 1] * evaluationPosition;
-            for (int p = 0; p < terms; p++) evalVector[p] = evalPowers[p];
+            return new QrDecomposition(design);
+        }
 
-            // d = normal^{-1} * evalVector, then coefficient_j = sum_p d[p] * points_j^p
-            double[] d = SolveLinearSystem(normal, evalVector);
-            double[] coefficients = new double[window];
-            for (int j = 0; j < window; j++)
-            {
-                double sum = 0.0;
-                double x = points[j];
-                double power = 1.0;
-                for (int p = 0; p < terms; p++)
-                {
-                    sum += d[p] * power;
-                    power *= x;
-                }
-                coefficients[j] = sum;
-            }
+        private static double[] SavGolCoefficients(QrDecomposition qr, int polyOrder, double evaluationPosition, int half)
+        {
+            int terms = polyOrder + 1;
+            double scale = Math.Max(1.0, half);
+            double[] evalVector = ChebyshevBasis(evaluationPosition / scale, terms);
+            double[] upper = qr.SolveTranspose(evalVector);
+            double[] coefficients = qr.ApplyQ(upper);
+            EnsureFinite(coefficients, "Savitzky-Golay coefficients are non-finite. Try a lower smoothing order.");
             return coefficients;
         }
 
@@ -702,7 +975,8 @@ namespace Xplore
             int n = y.Length;
             int half = window / 2;
             double[] smoothed = new double[n];
-            double[] center = SavGolCoefficients(window, polyOrder, 0.0, half);
+            QrDecomposition qr = SavGolDesign(window, polyOrder, half);
+            double[] center = SavGolCoefficients(qr, polyOrder, 0.0, half);
 
             for (int i = half; i + half < n; i++)
             {
@@ -716,7 +990,7 @@ namespace Xplore
             }
             for (int i = 0; i < half; i++)
             {
-                double[] coefficients = SavGolCoefficients(window, polyOrder, i - half, half);
+                double[] coefficients = SavGolCoefficients(qr, polyOrder, i - half, half);
                 double sum = 0.0;
                 for (int j = 0; j < window; j++) sum += coefficients[j] * y[j];
                 smoothed[i] = sum;
@@ -724,14 +998,10 @@ namespace Xplore
             int rightStart = n - window;
             for (int i = n - half; i < n; i++)
             {
-                double[] coefficients = SavGolCoefficients(window, polyOrder, (i - rightStart) - half, half);
+                double[] coefficients = SavGolCoefficients(qr, polyOrder, (i - rightStart) - half, half);
                 double sum = 0.0;
                 for (int j = 0; j < window; j++) sum += coefficients[j] * y[rightStart + j];
                 smoothed[i] = sum;
-            }
-            for (int i = 0; i < n; i++)
-            {
-                if (smoothed[i] < 0.0) smoothed[i] = 0.0;
             }
             return smoothed;
         }
